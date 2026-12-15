@@ -2560,7 +2560,7 @@ app.patch("/api/extrapolate/reorder", (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, '127.0.0.1', () => {
   console.log(`Spend Less running at http://localhost:${PORT}`);
   console.log(`Database path: ${dbPath}`);
 });

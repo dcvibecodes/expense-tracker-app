@@ -1,6 +1,30 @@
-# Spend Less v4.12.0
+# Spend Less v4.13.0
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
+
+## What's New in v4.13.0
+
+### Account Sign-In Replaces the PIN Lock
+
+- **Workspace-style username + password account** — Spend Less now uses the same single-account auth as Invest More and Workspace: username (trimmed, max 50 characters, case-insensitive sign-in) and password (at least 8 characters, at most 72 UTF-8 bytes), hashed with `bcryptjs` at cost 12. Fresh installs require account setup — the app is no longer fail-open. Code: `auth.js`, `server.js`.
+- **Sign-in / setup / migration screens** — a server-rendered, mobile-friendly page (dark-mode aware) with proper form semantics and password-manager attributes (`autocomplete="username"`, `current-password`, `new-password`, show/hide toggle). "Sign in", "Create account", "Migrate account", and "Forgot password?" flows use one `aria-live` error region, generic errors, loading/disabled submit buttons, and never prefill the username from the server.
+- **Recovery code kept** — generated at setup and migration (16 uppercase hex characters, 64 bits) and stored only as a bcrypt hash in `users.recovery_hash`; shown once with a copy button and warning. "Forgot password?" asks for username + recovery code + a new password, rotates the recovery code, signs out every other session, and signs this browser in. Settings → Account → **Generate new recovery code** rotates it after confirming the current password.
+- **Settings → Account (last card, matching Invest More)** — shows the signed-in username, change username (current password required), change password (current + new + confirm; signs out other sessions), generate new recovery code, and Sign out. The App Lock card, PIN UI, and **Disable Lock** are gone; account auth cannot be disabled.
+- **Endpoints** — `GET /api/session` (`needsSetup`, `needsMigration`, `authenticated`, `username` only when signed in, `usernameRequired`, CSRF token only when signed in, version); `POST /api/setup`; `POST /api/login`; `POST /api/logout`; `POST /api/password`; `POST /api/account/username`; `POST /api/account/recovery-code`; `POST /api/auth/migrate`; `POST /api/auth/recovery`. All `/api/lock/*` endpoints were removed. Setup/migrate refuse to overwrite an existing account (409), and setup refuses while a legacy PIN exists (409) so an unauthenticated caller cannot take over a locked app.
+- **Rate limiting** — credential endpoints use the existing in-memory limiter at 10 attempts/minute/IP per action (setup, login, migrate, recovery, password, username, recovery-code). In-memory limits reset on server restart (same limitation as before).
+- **Hygiene** — login always runs a bcrypt comparison (dummy hash when no account exists) and returns the same "Incorrect username or password" error for wrong username and wrong password; username comparison is timing-safe; migration/recovery credential checks use generic errors; passwords over 72 UTF-8 bytes are rejected instead of silently truncated by bcrypt.
+- **Personal access tokens unchanged** — scopes and idempotency are untouched; existing tokens keep working through migration without reissue. Token management now requires a configured account and a signed-in session (403 when no account exists, 401 when signed out).
+- **Service worker** — cache bumped to `spend-less-v11`; all `/api/*` traffic (including `/api/session` and the new auth/account routes) is network-only, and the sign-in page is never cached.
+
+### Migration from the PIN Lock — Read Before Upgrading
+
+- **Back up first** — copy `data/expenses.db` somewhere safe before deploying.
+- **What happens on first load** — an existing PIN install shows a one-time migration screen: *"Spend Less now uses a username and password instead of a PIN. Enter your current PIN and choose your new sign-in."* You can enter your current PIN or switch to the recovery code form ("Forgot PIN? Use recovery code"). Legacy PBKDF2-SHA256 and old unsalted SHA-256 PIN/recovery hashes are verified only for this migration; no PIN-verification endpoint remains afterwards.
+- **Atomic migration** — on success the `users` row (bcrypt cost 12 password + recovery hashes) is inserted and the `app_lock` row is deleted in one transaction, then a **new recovery code is shown once**. A wrong PIN/recovery returns a generic error, changes nothing, and counts toward the rate limit. A DB error rolls back so the old PIN still works. Concurrent or repeat migrates after the account exists return 409.
+- **API tokens** — personal access tokens keep working through migration with no reissue (both before and after the account exists). Managing tokens in Settings requires the account to be configured first, so complete the migration screen to use the API Tokens card.
+- **Sessions** — the cookie name stays `connect.sid` (so existing browser sessions are not invalidated by the upgrade), and sessions authenticated under the PIN before the upgrade remain valid and are upgraded to account sessions on their next request. The browser performing the migration gets a fresh session id.
+- **Rollback** — restore the database backup and run the previous version. **After migration, rolling back the code without restoring the DB will lock you out**: the PIN row is gone and the old version has no `users` table.
+- **Backups/exports** — CSV export contains only expense columns and never includes password/recovery/PIN hashes or session data. Spend Less has no JSON restore endpoint; restoring the database file is the backup path (an old DB file restores the legacy `app_lock` row and therefore lands in the migration screen, not an open app).
 
 ## What's New in v4.12.0
 
@@ -46,18 +70,17 @@ Personal expense tracking PWA with SQLite database. Part of a unified suite with
 
 - **Bearer tokens with two profiles** — create tokens in Settings → API tokens. `read` (default) can run budget queries; `write` can also create, edit and delete single expenses. No custom ACLs.
 - **Atomic idempotent creates** — token `POST /api/expenses` requires an `Idempotency-Key` header. Replays return `200 { id, deduplicated: true }`; a replay after delete returns `deleted: true` without recreating. Key reuse with a different payload returns `409`.
-- **Fail-safe auth** — bad/unknown/revoked tokens get `401` on every route (including `/api/csrf-token` and lock routes), never fall through to session or unlocked mode. Tokens never serve HTML and never reach batch, category-write, settings-write, import, forecast, scratchpad, lock, or token-management routes.
+- **Fail-safe auth** — bad/unknown/revoked tokens get `401` on every route (including `/api/csrf-token`, `/api/session`, and auth routes), never fall through to session auth. Tokens never serve HTML and never reach batch, category-write, settings-write, import, forecast, auth/account, or token-management routes.
 - **Hygiene** — token responses and `/api/tokens*` send `Cache-Control: no-store`; the service worker never caches token traffic; hashes only at rest; raw token shown once. Serve over HTTPS in production (tokens are bearer secrets).
-- **No existing behavior changed** — browser session flow, PIN/lock, CSRF, and route shapes are unchanged.
 
 ### API
 
 - Auth: `Authorization: Bearer $TEST_TOKEN`.
 - `read` allows: `GET /api/expenses`, `GET /api/expenses/:id` (digits only), `GET /api/reports`, `GET /api/reports/cumulative`, `GET /api/categories`, `GET /api/suggestions`, `GET /api/details`, `GET /api/settings`, `GET /api/currency-rates`, `GET /api/charts`, `GET /api/charts/average`, `GET /api/export/csv`; `POST /api/expenses/check-duplicate`.
 - `write` adds: `POST /api/expenses` (requires `Idempotency-Key`), `PUT /api/expenses/:id`, `DELETE /api/expenses/:id`.
-- Always denied for tokens (403): `/api/csrf-token`, all `/api/lock/*`, all `/api/tokens*`, `PATCH /api/expenses/batch*`, category writes, `PUT /api/settings`, currency-rate writes, `POST /api/import/csv`, all `/api/extrapolate/*`, `PUT /api/scratchpad`.
+- Always denied for tokens (403): `/api/csrf-token`, `/api/session`, all `/api/setup`, `/api/login`, `/api/logout`, `/api/password`, `/api/account/*`, `/api/auth/*`, all `/api/tokens*`, `PATCH /api/expenses/batch*`, category writes, `PUT /api/settings`, currency-rate writes, `POST /api/import/csv`, all `/api/extrapolate/*`.
 - Idempotency: send `Idempotency-Key: <1-200 chars>` (header, or `idempotency_key` body fallback). Payload fingerprint is canonical JSON with numeric normalization for `amount`, `original_amount`, `exchange_rate` only. Same key + same payload → `200 deduplicated:true` (one row total, safe for concurrent retries). Same key + different payload → `409`. Deleted-resource replay → `200 { id, deduplicated:true, deleted:true }`, no new row. Failures between claim and insert leave no claim and no expense, so the key can be retried.
-- Token management (unlocked browser session only, lock must be configured): `GET /api/tokens`, `POST /api/tokens { name?, profile? }` → `201 { id, name, profile, token, created_at }` (raw shown once), `POST /api/tokens/:id/revoke`.
+- Token management (signed-in browser session only, account must be configured): `GET /api/tokens`, `POST /api/tokens { name?, profile? }` → `201 { id, name, profile, token, created_at }` (raw shown once), `POST /api/tokens/:id/revoke`.
 - Rate limits: valid tokens `300/hour` per token → `429 { error: "Token rate limit reached. Slow down and try again later." }`; invalid-token attempts `60/hour` per IP.
 - HTTPS note: tokens are bearer secrets — only use over HTTPS in production.
 - Agent rule: a token profile is technical capability, not permission — only create, edit, or delete entries the owner has explicitly instructed, and never invent operations on your own.
@@ -685,7 +708,7 @@ Recurring series set up before this update will not automatically generate notif
 - **Batch operations** — rename details across entries, reassign categories in bulk (in Settings)
 - **Categories** — up to 15, custom colors, rename propagates everywhere
 - **Date format** — configurable (MM/DD/YYYY, DD/MM/YYYY, YYYY-MM-DD)
-- **App Lock** — 6-digit PIN with PBKDF2 hashing, recovery code, rate limiting
+- **Account auth** — username + password (bcryptjs cost 12), recovery code, sign-out, change username/password, rate limiting; legacy PIN installs migrate in-browser
 - **Dark mode** — theme toggle in Settings (Auto / Light / Dark); Auto follows device preference
 - **Refresh** — header refresh button, auto-refresh when returning to the app, and a reload when tapping back to the Tracker tab; sees edits made outside the app (e.g. via the API) without a full reload
 - **PWA** — installable, service worker for offline shell
@@ -707,7 +730,7 @@ Runs at http://localhost:3000
 | Database | SQLite3 |
 | Frontend | Vanilla JS (no framework, no build step) |
 | Charts | Chart.js 4.4.7 (bundled locally) |
-| Security | PBKDF2 PIN hashing, express-session, rate limiting |
+| Security | bcryptjs (cost 12) account passwords/recovery, express-session, CSRF, rate limiting |
 | PWA | Service worker, Web App Manifest |
 
 ## Data

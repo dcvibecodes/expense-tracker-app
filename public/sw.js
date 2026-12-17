@@ -1,6 +1,5 @@
-const CACHE_NAME = "spend-less-v10";
+const CACHE_NAME = "spend-less-v11";
 const STATIC_ASSETS = [
-  "/",
   "/manifest.json",
   "/favicon.svg",
   "/favicon-32.png",
@@ -36,11 +35,10 @@ self.addEventListener("message", (event) => {
   }
 });
 
-// Fetch: network-first for API, cache-first for static assets
+// Fetch: network-only for API, network-first for static assets
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
-  // Never cache token-authenticated requests or token management responses
   const hasAuth = (() => {
     try {
       return !!event.request.headers.get("Authorization");
@@ -48,46 +46,36 @@ self.addEventListener("fetch", (event) => {
       return false;
     }
   })();
-  const isTokenRoute = url.pathname.startsWith("/api/tokens");
 
-  // API requests: network-first
+  // All API traffic — including /api/session, setup/login/migrate/recovery,
+  // account/password changes and /api/tokens* — is network-only. Nothing is
+  // ever read from or written to the cache, so signed-out pages can never
+  // serve stale authenticated data.
   if (url.pathname.startsWith("/api/")) {
-    // Token traffic is network-only: never serve from cache, never store.
-    if (hasAuth || isTokenRoute) {
-      event.respondWith(
-        fetch(event.request).catch(() => {
-          return new Response(JSON.stringify({ error: "You're offline. Connect to the internet to make changes." }), {
-            status: 503,
-            headers: { "Content-Type": "application/json" }
-          });
-        })
-      );
-      return;
-    }
     event.respondWith(
-      fetch(event.request)
-        .catch(async () => {
-          const cached = await caches.match(event.request);
-          if (cached) return cached;
-          return new Response(JSON.stringify({ error: "You're offline. Connect to the internet to make changes." }), {
-            status: 503,
-            headers: { "Content-Type": "application/json" }
-          });
-        })
+      fetch(event.request).catch(() => {
+        return new Response(JSON.stringify({ error: "You're offline. Connect to the internet to make changes." }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      })
     );
     return;
   }
 
-  // Static assets: network-first
-event.respondWith(
-  fetch(event.request)
-    .then((response) => {
-      if (response.ok && event.request.method === "GET" && !hasAuth) {
-        const clone = response.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-      }
-      return response;
-    })
-    .catch(() => caches.match(event.request))
-);
+  // Static assets: network-first. Never cache token traffic or the rendered
+  // sign-in/setup/migration page (served with X-Auth-Page / no-store).
+  event.respondWith(
+    fetch(event.request)
+      .then((response) => {
+        const cacheControl = response.headers.get("Cache-Control") || "";
+        const isAuthPage = !!response.headers.get("X-Auth-Page") || cacheControl.includes("no-store");
+        if (response.ok && event.request.method === "GET" && !hasAuth && !isAuthPage) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return response;
+      })
+      .catch(() => caches.match(event.request))
+  );
 });

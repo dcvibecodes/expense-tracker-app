@@ -62,6 +62,19 @@ class Client {
     this.csrf = r.json.token || r.json.csrfToken;
     return this;
   }
+  async refreshCsrf() {
+    const r = await this.req("GET", "/api/csrf-token");
+    this.csrf = r.json.token || r.json.csrfToken;
+    return this;
+  }
+}
+
+async function setupAccount(client, username = "owner", password = "correct horse battery") {
+  await client.init();
+  const r = await client.req("POST", "/api/setup", { username, password, confirm: password });
+  assert.equal(r.status, 200, r.text);
+  await client.refreshCsrf();
+  return r.json.recoveryCode;
 }
 
 let nextPort = 3200 + Math.floor(Math.random() * 400);
@@ -77,6 +90,7 @@ test("app page has no title bar or scratchpad, and the scratchpad API is gone", 
   const srv = await startServer({ dataDir: tmpDir(), port: p });
   try {
     const c = await new Client(p).init();
+    await setupAccount(c);
     const page = await c.req("GET", "/");
     assert.equal(page.status, 200);
     assert.ok(!/<header/.test(page.text), "no header bar");
@@ -92,6 +106,7 @@ test("create, list and delete expenses; unknown category is rejected", async () 
   const srv = await startServer({ dataDir: tmpDir(), port: p });
   try {
     const c = await new Client(p).init();
+    await setupAccount(c);
     const cats = (await c.req("GET", "/api/categories")).json;
     assert.ok(cats.length > 0);
     const today = new Date();
@@ -121,6 +136,7 @@ test("CSV export lists the saved expenses", async () => {
   const srv = await startServer({ dataDir: tmpDir(), port: p });
   try {
     const c = await new Client(p).init();
+    await setupAccount(c);
     const cats = (await c.req("GET", "/api/categories")).json;
     await c.req("POST", "/api/expenses", { date: "2026-03-05", details: "Export check", category: cats[0].name, amount: 123 });
     const csv = await c.req("GET", "/api/export/csv?year=2026&month=3");
@@ -129,21 +145,19 @@ test("CSV export lists the saved expenses", async () => {
   } finally { await stopServer(srv); }
 });
 
-test("PIN login survives a server restart", async () => {
+test("account login survives a server restart", async () => {
   const dataDir = tmpDir();
   const p = port();
   let srv = await startServer({ dataDir, port: p });
   const c = new Client(p);
   try {
-    await c.init();
-    assert.equal((await c.req("POST", "/api/lock/setup", { pin: "123456" })).status, 200);
-    assert.equal((await c.req("POST", "/api/lock/unlock", { pin: "123456" })).status, 200);
+    await setupAccount(c);
     assert.equal((await c.req("GET", "/api/expenses")).status, 200);
     await stopServer(srv);
     srv = await startServer({ dataDir, port: p });
     assert.equal((await c.req("GET", "/api/expenses")).status, 200, "still signed in after restart");
     const stranger = new Client(p);
-    assert.equal((await stranger.req("GET", "/api/expenses")).status, 401, "other visitors stay locked out");
+    assert.equal((await stranger.req("GET", "/api/expenses")).status, 401, "other visitors stay signed out");
   } finally { await stopServer(srv); }
 });
 
@@ -153,8 +167,7 @@ test("session ids are not stored in the database in plain text", async () => {
   const srv = await startServer({ dataDir, port: p });
   const c = new Client(p);
   try {
-    await c.init();
-    await c.req("POST", "/api/lock/setup", { pin: "123456" });
+    await setupAccount(c);
     const sid = decodeURIComponent(c.cookie.split("=")[1] || "").replace(/^s:/, "").split(".")[0];
     assert.ok(sid.length > 10, "found a session id");
     await stopServer(srv);
@@ -163,22 +176,22 @@ test("session ids are not stored in the database in plain text", async () => {
   } finally { await stopServer(srv); }
 });
 
-test("failed PIN attempts are counted per client when TRUST_PROXY=1", async () => {
+test("failed login attempts are counted per client when TRUST_PROXY=1", async () => {
   const dataDir = tmpDir();
   const p = port();
   const srv = await startServer({ dataDir, port: p, env: { TRUST_PROXY: "1" } });
   try {
-    const setup = await new Client(p).init();
-    await setup.req("POST", "/api/lock/setup", { pin: "123456" });
+    const setup = await new Client(p, { "X-Forwarded-For": "198.51.100.20" }).init();
+    await setupAccount(setup);
     const attacker = new Client(p, { "X-Forwarded-For": "203.0.113.9" });
     let blocked = false;
     for (let i = 0; i < 15; i++) {
-      const r = await attacker.req("POST", "/api/lock/unlock", { pin: "000000" });
+      const r = await attacker.req("POST", "/api/login", { username: "owner", password: "wrong password" });
       if (r.status === 429) { blocked = true; break; }
     }
-    assert.ok(blocked, "repeated wrong PINs get rate limited");
+    assert.ok(blocked, "repeated wrong logins get rate limited");
     const owner = new Client(p, { "X-Forwarded-For": "198.51.100.7" });
-    assert.equal((await owner.req("POST", "/api/lock/unlock", { pin: "123456" })).status, 200, "a different client is not locked out");
+    assert.equal((await owner.req("POST", "/api/login", { username: "owner", password: "correct horse battery" })).status, 200, "a different client is not locked out");
   } finally { await stopServer(srv); }
 });
 

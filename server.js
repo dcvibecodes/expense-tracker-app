@@ -5,9 +5,12 @@ const express = require("express");
 const session = require("express-session");
 const compression = require("compression");
 const sqlite3 = require("sqlite3").verbose();
+const bcrypt = require("bcryptjs");
+const auth = require("./auth");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+const VERSION = require("./package.json").version;
 
 // --- Rate Limiting (in-memory) ---
 const rateLimitMap = new Map(); // key -> { count, resetAt }
@@ -50,6 +53,10 @@ db.configure("busyTimeout", 5000);
 // connection so no foreign statement can interleave mid-transaction.
 const idemDb = new sqlite3.Database(dbPath);
 idemDb.configure("busyTimeout", 5000);
+// Dedicated connection for account/migration transactions (same isolation
+// reason as idemDb: no other statement can interleave mid-transaction).
+const authTxDb = new sqlite3.Database(dbPath);
+authTxDb.configure("busyTimeout", 5000);
 
 db.serialize(() => {
   db.run(`
@@ -157,6 +164,8 @@ db.serialize(() => {
     }
   });
 
+  // Legacy PIN lock table. Kept so existing installs can migrate in the
+  // browser; the single row is deleted after a successful migration.
   db.run(`
     CREATE TABLE IF NOT EXISTS app_lock (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -165,6 +174,16 @@ db.serialize(() => {
       recovery_hash TEXT NOT NULL,
       recovery_salt TEXT NOT NULL DEFAULT '',
       locked INTEGER NOT NULL DEFAULT 1
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT,
+      password_hash TEXT NOT NULL,
+      recovery_hash TEXT,
+      created_at TEXT NOT NULL
     )
   `);
 
@@ -218,16 +237,12 @@ db.serialize(() => {
   });
 });
 
-// --- Secure PIN hashing with PBKDF2 + salt ---
+// --- Legacy PIN hashing (PBKDF2 + salt, or old unsalted SHA-256) ---
+// Kept only to verify existing app_lock rows during in-browser migration.
 function hashPinSecure(pin, salt) {
   if (!salt) salt = crypto.randomBytes(16).toString("hex");
   const hash = crypto.pbkdf2Sync(pin, salt, 100000, 32, "sha256").toString("hex");
   return { hash, salt };
-}
-
-function verifyPin(pin, storedHash, storedSalt) {
-  const { hash } = hashPinSecure(pin, storedSalt);
-  return crypto.timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(storedHash, "hex"));
 }
 
 // Legacy fallback for old unsalted SHA-256 hashes (migration path)
@@ -235,8 +250,84 @@ function hashPinLegacy(pin) {
   return crypto.createHash("sha256").update(pin).digest("hex");
 }
 
+function safeTimingEqual(a, b) {
+  const ab = Buffer.from(String(a), "utf8");
+  const bb = Buffer.from(String(b), "utf8");
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+function verifyLegacySecret(value, storedHash, storedSalt) {
+  if (typeof storedHash !== "string" || !storedHash) return false;
+  try {
+    if (storedSalt) {
+      const { hash } = hashPinSecure(String(value), storedSalt);
+      return safeTimingEqual(hash, storedHash);
+    }
+    return safeTimingEqual(hashPinLegacy(String(value)), storedHash);
+  } catch (e) {
+    return false;
+  }
+}
+
+// --- Account credential hashing (bcryptjs, same cost as Workspace) ---
+const BCRYPT_ROUNDS = 12;
+// Fixed valid bcrypt hash used to equalize timing when no account exists.
+// Not a credential and never matches a real password.
+const DUMMY_HASH = "$2b$12$DuIFr3rU1QqnBqoGD7yHCOH2puMuj.6VaAXVGk97Y3wOwbKikCfcq";
+
+async function hashPassword(value) {
+  return bcrypt.hash(value, BCRYPT_ROUNDS);
+}
+
+async function comparePassword(value, hash) {
+  try {
+    return await bcrypt.compare(String(value), String(hash));
+  } catch (e) {
+    return false;
+  }
+}
+
 function generateRecoveryCode() {
-  return crypto.randomBytes(4).toString("hex").toUpperCase();
+  // 16 uppercase hex characters (64 bits) — shown once, stored as a bcrypt hash.
+  return crypto.randomBytes(8).toString("hex").toUpperCase();
+}
+
+function sessionIsAuthenticated(req, user, legacyLock) {
+  if (!req.session) return false;
+  if (user) {
+    if (req.session.userId && Number(req.session.userId) === Number(user.id)) return true;
+    // Sessions that proved the PIN before this upgrade stay valid and are
+    // upgraded to an account session on their next request.
+    if (req.session.authenticated === true) {
+      req.session.userId = user.id;
+      delete req.session.authenticated;
+      return true;
+    }
+    return false;
+  }
+  return req.session.authenticated === true && !!legacyLock;
+}
+
+function regenerateSession(req) {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function saveSession(req) {
+  return new Promise((resolve, reject) => {
+    req.session.save((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function credentialBlocked(req, res, action) {
+  // Same in-memory 10 attempts/minute/IP policy as the old PIN endpoints,
+  // applied separately to each credential action. Resets on server restart.
+  if (!rateLimit(`${action}:${req.ip}`)) {
+    res.status(429).json({ error: "Too many attempts. Please wait a minute." });
+    return true;
+  }
+  return false;
 }
 
 // --- Personal access tokens (Work items 2-4) ---
@@ -278,6 +369,51 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch((err) => {
+      console.error("Request error:", err && err.message ? err.message : err);
+      if (!res.headersSent) res.status(500).json({ error: "Server error." });
+      else next(err);
+    });
+  };
+}
+
+const asyncMiddleware = asyncHandler;
+
+async function getAccountUser() {
+  return dbGetAsync(db, "SELECT id, username, password_hash, recovery_hash, created_at FROM users ORDER BY id LIMIT 1");
+}
+
+async function hasLegacyLock() {
+  const row = await dbGetAsync(db, "SELECT id FROM app_lock WHERE id = 1");
+  return !!row;
+}
+
+// Run a write transaction on the dedicated auth connection. Transactions are
+// queued so two concurrent auth requests never interleave on one connection.
+// Any error rolls the whole transaction back, so a failed migration leaves
+// the PIN intact.
+let authTxQueue = Promise.resolve();
+function withAuthTransaction(work) {
+  const run = authTxQueue.then(async () => {
+    // Wait for the shared connection's startup schema queue before using the
+    // separate transaction connection on a freshly created database.
+    await dbGetAsync(db, "SELECT id FROM users LIMIT 1");
+    await dbRunAsync(authTxDb, "BEGIN IMMEDIATE");
+    try {
+      const result = await work(authTxDb);
+      await dbRunAsync(authTxDb, "COMMIT");
+      return result;
+    } catch (err) {
+      try { await dbRunAsync(authTxDb, "ROLLBACK"); } catch (_) {}
+      throw err;
+    }
+  });
+  authTxQueue = run.catch(() => {});
+  return run;
+}
+
 async function busyRetry(fn, attempts = 5) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
@@ -296,7 +432,7 @@ async function busyRetry(fn, attempts = 5) {
 }
 
 // Fail-safe bearer auth. Runs before every route handler including
-// /api/csrf-token and /api/lock/*.
+// /api/csrf-token, /api/session and the auth routes.
 function tokenAuth(req, res, next) {
   const authHeader = req.headers["authorization"];
   if (authHeader === undefined || authHeader === null || authHeader === "") {
@@ -469,11 +605,10 @@ app.use(session({
 // --- CSRF Protection ---
 // Exempt paths that need to work before auth or before the frontend has a token
 const CSRF_EXEMPT_PATHS = [
-  "/api/lock/status",
-  "/api/lock/unlock",
-  "/api/lock/recovery",
-  "/api/lock/setup",
-  "/api/lock/disable",
+  "/api/setup",
+  "/api/login",
+  "/api/auth/migrate",
+  "/api/auth/recovery",
   "/api/csrf-token"
 ];
 
@@ -495,10 +630,10 @@ function csrfProtectionMiddleware(req, res, next) {
   // Exempt certain paths
   if (CSRF_EXEMPT_PATHS.includes(req.path)) return next();
 
-  // Token-management routes decide auth themselves (401 when locked without
-  // session, 403 when no lock). Let unauthenticated requests through so they
-  // get the correct auth status instead of a CSRF 403.
-  if (req.path.startsWith("/api/tokens") && (!req.session || req.session.authenticated !== true)) {
+  // Token-management routes decide auth themselves (401 when signed out,
+  // 403 when no account). Let unauthenticated requests through so they get
+  // the correct auth status instead of a CSRF 403.
+  if (req.path.startsWith("/api/tokens") && (!req.session || (req.session.authenticated !== true && !req.session.userId))) {
     return next();
   }
 
@@ -511,17 +646,17 @@ function csrfProtectionMiddleware(req, res, next) {
 }
 
 function authMiddleware(req, res, next) {
-  // Token requests: scope gate already decided. Never serve HTML/lock page.
+  // Token requests: scope gate already decided. Never serve HTML/auth page.
   if (req.token) {
     if (req.path.startsWith("/api/")) return next();
     return denyToken(res);
   }
   const openPaths = [
-    "/api/lock/status",
-    "/api/lock/unlock",
-    "/api/lock/recovery",
-    "/api/lock/setup",
-    "/api/lock/disable",
+    "/api/session",
+    "/api/setup",
+    "/api/login",
+    "/api/auth/migrate",
+    "/api/auth/recovery",
     "/api/csrf-token",
     "/manifest.json",
     "/sw.js",
@@ -536,102 +671,451 @@ function authMiddleware(req, res, next) {
     "/apple-touch-icon.png",
     "/icon-192.png",
     "/icon-512.png"
-];
+  ];
 
   if (openPaths.includes(req.path)) {
     return next();
   }
+  // Self-hosted fonts must load on the sign-in page itself
+  if (req.path.startsWith("/fonts/")) {
+    return next();
+  }
+  // Token management decides its own 401/403 (requires session + configured account).
+  if (req.path === "/api/tokens" || req.path.startsWith("/api/tokens/")) {
+    return next();
+  }
 
-  // If no lock is configured, allow all access
-  db.get("SELECT id FROM app_lock WHERE id = 1", (err, lockRow) => {
-    if (err || !lockRow) {
+  return Promise.resolve().then(async () => {
+    const user = await getAccountUser();
+    const legacyLock = user ? false : await hasLegacyLock();
+    if (sessionIsAuthenticated(req, user, legacyLock)) {
       return next();
     }
-
-    // If session is authenticated, allow through
-    if (req.session && req.session.authenticated) {
-      return next();
-    }
-
-    // Not authenticated — block
     if (req.path.startsWith("/api/")) {
-      return res.status(401).json({ error: "Unauthorized. Please unlock the app first." });
+      return res.status(401).json({ error: "Unauthorized. Please sign in first." });
     }
-
-    // Self-hosted fonts must load on the lock screen itself
-    if (req.path.startsWith("/fonts/")) {
-      return next();
-    }
-
-    // For browser requests, serve the lock page
-    return res.send(getLockPage());
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Auth-Page", "1");
+    return res.send(getAuthPage());
+  }).catch((err) => {
+    console.error("Auth middleware error:", err && err.message ? err.message : err);
+    if (req.path.startsWith("/api/")) return res.status(500).json({ error: "DB error" });
+    return res.status(500).send("Server error");
   });
 }
 
-function getLockPage() {
+function getAuthPage() {
+  const APP_NAME = "Spend Less";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Spend Less - Locked</title>
-  <link rel="preload" href="/fonts/fraunces-latin-var.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/fonts/outfit-latin-var.woff2" as="font" type="font/woff2" crossorigin>
-  <style>
-    @font-face { font-family: 'Fraunces'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/fraunces-latin-var.woff2') format('woff2'); }
-    @font-face { font-family: 'Outfit'; font-style: normal; font-weight: 300 700; font-display: swap; src: url('/fonts/outfit-latin-var.woff2') format('woff2'); }
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5efe6; display: flex; align-items: center; justify-content: center; min-height: 100vh; -webkit-font-smoothing: antialiased; }
-     @media (prefers-color-scheme: dark) { body { background: #000000; } .lock-modal { background: #000000; border-color: #232323; } h2 { color: #e4e4e4; } .subtitle { color: #6a6a6a; } input[type="password"], input[type="text"] { background: #000000; border-color: #232323; color: #e4e4e4; } input:focus { border-color: #f5f5f5; box-shadow: 0 0 0 2px rgba(255,255,255,0.14); } button { background: #f5f5f5; color: #000000; } button:hover { opacity: 0.85; background: #f5f5f5; } .error { color: #f87171; } .recovery-link a { color: #f5f5f5; } }
-     .lock-modal { background: #fdfbf7; border: 1px solid #e8ddd0; border-radius: 12px; padding: 36px 32px; width: 100%; max-width: 340px; text-align: center; }
-    h2 { margin-bottom: 6px; font-family: 'Fraunces', serif; font-size: 1.1rem; font-weight: 700; color: #1a1a1a; }
-    .subtitle { color: #aaa; font-size: 0.72rem; margin: 0 0 18px; }
-     input[type="password"], input[type="text"] { display: block; width: 100%; text-align: center; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 1.2rem; letter-spacing: 0.3em; margin-bottom: 10px; padding: 8px; border: 1px solid #e8ddd0; border-radius: 5px; background: #f5efe6; color: #2c241b; outline: none; transition: border-color 0.15s; }
-    input:focus { border-color: #111; box-shadow: 0 0 0 2px rgba(0,0,0,0.1); }
-    button { width: 100%; padding: 8px 16px; background: #111; color: #fff; border: none; border-radius: 5px; font-size: 0.76rem; font-weight: 550; cursor: pointer; margin-bottom: 8px; min-height: 34px; font-family: inherit; transition: opacity 0.15s; }
-    button:hover { opacity: 0.85; }
-    .error { color: #c53030; font-size: 0.72rem; display: none; margin: 6px 0; }
-    .recovery-link { font-size: 0.72rem; margin-top: 6px; }
-    .recovery-link a { color: #111; font-weight: 600; text-decoration: none; cursor: pointer; }
-    .recovery-link a:hover { text-decoration: underline; }
-    .recovery-section { display: none; margin-top: 10px; }
-  </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>${APP_NAME} — Sign in</title>
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/favicon-16.png" sizes="16x16" type="image/png">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#f5efe6">
+<link rel="preload" href="/fonts/fraunces-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/outfit-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+(function(){
+  try {
+    var s = localStorage.getItem("theme-preference");
+    var theme = s === "dark" ? "dark" : s === "light" ? "light" : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+    var m = document.querySelector('meta[name="theme-color"]');
+    if (m) m.setAttribute("content", theme === "dark" ? "#000000" : "#f5efe6");
+  } catch (e) {}
+})();
+</script>
+<style>
+  @font-face { font-family: 'Fraunces'; font-style: normal; font-weight: 100 900; font-display: swap; src: url('/fonts/fraunces-latin-var.woff2') format('woff2'); }
+  @font-face { font-family: 'Outfit'; font-style: normal; font-weight: 300 700; font-display: swap; src: url('/fonts/outfit-latin-var.woff2') format('woff2'); }
+  :root {
+    --bg: #f5efe6; --surface: #fdfbf7; --elevated: #fcfcfc; --text: #2c241b;
+    --text-secondary: #6b5c4c; --text-faint: #9a8a7a; --border: #e8ddd0;
+    --accent: #111111; --accent-glow: rgba(44,36,27,0.11); --red: #c53030;
+  }
+  [data-theme="dark"] {
+    --bg: #000000; --surface: #141414; --elevated: #1c1c1c; --text: #e4e4e4;
+    --text-secondary: #a0a0a0; --text-faint: #737373; --border: #2a2a2a;
+    --accent: #f5f5f5; --accent-glow: rgba(255,255,255,0.10); --red: #f87171;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #000000; --surface: #141414; --elevated: #1c1c1c; --text: #e4e4e4;
+      --text-secondary: #a0a0a0; --text-faint: #737373; --border: #2a2a2a;
+      --accent: #f5f5f5; --accent-glow: rgba(255,255,255,0.10); --red: #f87171;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh; min-height: 100dvh;
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+    -webkit-font-smoothing: antialiased; overflow-x: hidden;
+  }
+  [hidden] { display: none !important; }
+  .auth-card {
+    width: 100%; max-width: 380px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 14px; padding: 30px 26px;
+    box-shadow: var(--shadow-card, 0 1px 2px rgba(0,0,0,0.05));
+  }
+  h1 {
+    font-family: 'Fraunces', Georgia, serif; font-size: 1.25rem; font-weight: 700;
+    margin: 0 0 8px; color: var(--text); text-align: center; letter-spacing: -0.01em;
+  }
+  .subtitle {
+    color: var(--text-faint); font-size: 0.78rem; line-height: 1.45;
+    margin: 0 0 18px; text-align: center;
+  }
+  label {
+    display: block; font-size: 0.72rem; color: var(--text-secondary);
+    margin: 12px 0 4px; text-align: left;
+  }
+  input[type="text"], input[type="password"] {
+    display: block; width: 100%; min-height: 42px; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--elevated);
+    color: var(--text); font-family: inherit; font-size: 1rem; outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+  .pw-wrap { position: relative; }
+  .pw-wrap input { padding-right: 62px; }
+  .pw-toggle {
+    position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+    background: transparent; border: none; color: var(--text-secondary);
+    font-family: inherit; font-size: 0.7rem; font-weight: 600; cursor: pointer;
+    padding: 8px 8px; min-height: 36px; min-width: 48px;
+  }
+  .pw-toggle:hover { color: var(--text); }
+  .primary {
+    width: 100%; margin-top: 18px; padding: 10px 16px; min-height: 42px;
+    background: var(--accent); color: var(--surface); border: none; border-radius: 6px;
+    font-family: inherit; font-size: 0.82rem; font-weight: 600; cursor: pointer;
+    transition: opacity 0.15s;
+  }
+  .primary:hover { opacity: 0.85; }
+  .primary:disabled { opacity: 0.5; cursor: not-allowed; }
+  .secondary {
+    width: 100%; margin-top: 8px; padding: 9px 16px; min-height: 40px;
+    background: transparent; color: var(--text-secondary); border: 1px solid var(--border);
+    border-radius: 6px; font-family: inherit; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+  }
+  .secondary:hover { color: var(--text); border-color: var(--accent); }
+  .error { color: var(--red); font-size: 0.74rem; margin: 10px 0 0; min-height: 1.1em; text-align: center; }
+  .hint { color: var(--text-faint); font-size: 0.68rem; margin: 6px 0 0; }
+  .link-row { font-size: 0.74rem; margin: 12px 0 0; text-align: center; }
+  .link-row a { color: var(--accent); font-weight: 600; text-decoration: none; }
+  .link-row a:hover { text-decoration: underline; }
+  .recovery-code {
+    display: block; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 1.05rem;
+    font-weight: 700; letter-spacing: 0.08em; word-break: break-all; text-align: center;
+    background: var(--elevated); border: 1px dashed var(--border); border-radius: 6px;
+    padding: 12px; margin: 14px 0; color: var(--accent); user-select: all;
+  }
+  .loading { text-align: center; color: var(--text-faint); font-size: 0.82rem; padding: 12px 0; }
+  @media (max-width: 420px) { .auth-card { padding: 24px 18px; } }
+</style>
 </head>
 <body>
-  <div class="lock-modal">
-    <h2>Spend Less Locked</h2>
-    <p class="subtitle">Enter your 6-digit PIN to access the app.</p>
-    <input type="password" id="pin" maxlength="6" inputmode="numeric" pattern="[0-9]*" placeholder="••••••" autofocus />
-    <button id="unlock-btn" type="button">Unlock</button>
-    <p class="error" id="error"></p>
-    <p class="recovery-link"><a id="show-recovery">Forgot PIN? Use recovery code</a></p>
-    <div class="recovery-section" id="recovery-section">
-      <input type="text" id="recovery-input" placeholder="Recovery code" />
-      <button id="recovery-btn" type="button">Recover</button>
+<main class="auth-card">
+  <div id="loading-view" class="loading">Loading…</div>
+
+  <form id="setup-form" class="view" hidden novalidate>
+    <h1>Create your account</h1>
+    <p class="subtitle">Set up the username and password you'll use to sign in to ${APP_NAME}.</p>
+    <label for="setup-username">Username</label>
+    <input type="text" id="setup-username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="50" required />
+    <label for="setup-password">Password</label>
+    <div class="pw-wrap">
+      <input type="password" id="setup-password" name="password" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="setup-password" aria-label="Show password">Show</button>
     </div>
+    <label for="setup-confirm">Confirm password</label>
+    <div class="pw-wrap">
+      <input type="password" id="setup-confirm" name="confirm" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="setup-confirm" aria-label="Show password">Show</button>
+    </div>
+    <p class="hint">At least 8 characters.</p>
+    <button type="submit" class="primary" id="setup-submit">Create account</button>
+    <p class="error" role="alert" aria-live="assertive" id="setup-error"></p>
+  </form>
+
+  <form id="migrate-form" class="view" hidden novalidate>
+    <h1>Migrate your account</h1>
+    <p class="subtitle">${APP_NAME} now uses a username and password instead of a PIN. Enter your current PIN and choose your new sign-in.</p>
+    <div id="migrate-pin-group">
+      <label for="migrate-pin">Current PIN</label>
+      <input type="password" id="migrate-pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" />
+    </div>
+    <div id="migrate-recovery-group" hidden>
+      <label for="migrate-recovery">Recovery code</label>
+      <input type="text" id="migrate-recovery" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" />
+    </div>
+    <p class="link-row"><a href="#" id="migrate-toggle">Forgot PIN? Use recovery code</a></p>
+    <label for="migrate-username">Username</label>
+    <input type="text" id="migrate-username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="50" required />
+    <label for="migrate-password">New password</label>
+    <div class="pw-wrap">
+      <input type="password" id="migrate-password" name="password" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="migrate-password" aria-label="Show password">Show</button>
+    </div>
+    <label for="migrate-confirm">Confirm password</label>
+    <div class="pw-wrap">
+      <input type="password" id="migrate-confirm" name="confirm" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="migrate-confirm" aria-label="Show password">Show</button>
+    </div>
+    <p class="hint">At least 8 characters.</p>
+    <button type="submit" class="primary" id="migrate-submit">Migrate account</button>
+    <p class="error" role="alert" aria-live="assertive" id="migrate-error"></p>
+  </form>
+
+  <form id="login-form" class="view" hidden novalidate>
+    <h1>Sign in</h1>
+    <p class="subtitle">Sign in to ${APP_NAME}.</p>
+    <label for="login-username">Username</label>
+    <input type="text" id="login-username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="50" required />
+    <label for="login-password">Password</label>
+    <div class="pw-wrap">
+      <input type="password" id="login-password" name="password" autocomplete="current-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="login-password" aria-label="Show password">Show</button>
+    </div>
+    <button type="submit" class="primary" id="login-submit">Sign in</button>
+    <p class="error" role="alert" aria-live="assertive" id="login-error"></p>
+    <p class="link-row"><a href="#" id="login-forgot">Forgot password?</a></p>
+  </form>
+
+  <form id="recovery-form" class="view" hidden novalidate>
+    <h1>Reset password</h1>
+    <p class="subtitle">Enter your username and recovery code, then choose a new password.</p>
+    <label for="recovery-username">Username</label>
+    <input type="text" id="recovery-username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="50" required />
+    <label for="recovery-code-input">Recovery code</label>
+    <input type="text" id="recovery-code-input" name="recoveryCode" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" required />
+    <label for="recovery-password">New password</label>
+    <div class="pw-wrap">
+      <input type="password" id="recovery-password" name="password" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="recovery-password" aria-label="Show password">Show</button>
+    </div>
+    <label for="recovery-confirm">Confirm password</label>
+    <div class="pw-wrap">
+      <input type="password" id="recovery-confirm" name="confirm" autocomplete="new-password" maxlength="200" required />
+      <button type="button" class="pw-toggle" data-target="recovery-confirm" aria-label="Show password">Show</button>
+    </div>
+    <p class="hint">At least 8 characters.</p>
+    <button type="submit" class="primary" id="recovery-submit">Reset password</button>
+    <p class="error" role="alert" aria-live="assertive" id="recovery-error"></p>
+    <p class="link-row"><a href="#" id="recovery-back">Back to sign in</a></p>
+  </form>
+
+  <div id="result-view" class="view" hidden>
+    <h1>Save your recovery code</h1>
+    <p class="subtitle">This is the only time this code will be shown. You won't see it again — save it somewhere safe. You'll need it if you forget your password.</p>
+    <code id="recovery-code" class="recovery-code"></code>
+    <button type="button" class="secondary" id="copy-recovery">Copy code</button>
+    <p class="hint" id="copy-status" role="status"></p>
+    <button type="button" class="primary" id="continue-btn">I've saved it — continue</button>
   </div>
-  <script>
-    const errorEl = document.getElementById("error");
-    document.getElementById("unlock-btn").addEventListener("click", async () => {
-      const pin = document.getElementById("pin").value;
-      if (!pin) return;
-      const resp = await fetch("/api/lock/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin }) });
-      if (resp.ok) { window.location.reload(); }
-      else { const d = await resp.json(); errorEl.textContent = d.error || "Incorrect PIN"; errorEl.style.display = "block"; }
+</main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  function show(id) {
+    var views = document.querySelectorAll(".view");
+    for (var i = 0; i < views.length; i++) views[i].hidden = views[i].id !== id;
+    $("loading-view").hidden = true;
+  }
+  function setError(id, msg) { $(id).textContent = msg || ""; }
+  function setBusy(btn, busy, busyLabel) {
+    if (busy) {
+      btn.dataset.label = btn.textContent;
+      btn.textContent = busyLabel;
+      btn.disabled = true;
+    } else {
+      if (btn.dataset.label) btn.textContent = btn.dataset.label;
+      btn.disabled = false;
+    }
+  }
+  async function postJson(url, body) {
+    try {
+      var res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {})
+      });
+      var data = {};
+      try { data = await res.json(); } catch (e) {}
+      return { ok: res.ok, status: res.status, data: data };
+    } catch (e) {
+      return { ok: false, status: 0, data: { error: "Network error. Check your connection and try again." } };
+    }
+  }
+  function showRecovery(code) {
+    $("recovery-code").textContent = code || "";
+    $("copy-status").textContent = "";
+    $("continue-btn").textContent = "I've saved it — continue";
+    show("result-view");
+  }
+
+  // Show/hide password toggles
+  var toggles = document.querySelectorAll(".pw-toggle");
+  for (var t = 0; t < toggles.length; t++) {
+    toggles[t].addEventListener("click", function () {
+      var input = $(this.getAttribute("data-target"));
+      if (!input) return;
+      var showPw = input.type === "password";
+      input.type = showPw ? "text" : "password";
+      this.textContent = showPw ? "Hide" : "Show";
+      this.setAttribute("aria-label", showPw ? "Hide password" : "Show password");
     });
-    document.getElementById("pin").addEventListener("keydown", (e) => { if (e.key === "Enter") document.getElementById("unlock-btn").click(); });
-    document.getElementById("show-recovery").addEventListener("click", () => { document.getElementById("recovery-section").style.display = "block"; });
-    document.getElementById("recovery-btn").addEventListener("click", async () => {
-      const code = document.getElementById("recovery-input").value;
-      if (!code) return;
-      const resp = await fetch("/api/lock/recovery", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
-      if (resp.ok) { window.location.reload(); }
-      else { const d = await resp.json(); errorEl.textContent = d.error || "Invalid code"; errorEl.style.display = "block"; }
+  }
+
+  // Migration: PIN vs recovery code
+  var migrationUsesRecovery = false;
+  $("migrate-toggle").addEventListener("click", function (e) {
+    e.preventDefault();
+    migrationUsesRecovery = !migrationUsesRecovery;
+    $("migrate-pin-group").hidden = migrationUsesRecovery;
+    $("migrate-recovery-group").hidden = !migrationUsesRecovery;
+    $("migrate-toggle").textContent = migrationUsesRecovery ? "Use PIN instead" : "Forgot PIN? Use recovery code";
+    setError("migrate-error", "");
+    (migrationUsesRecovery ? $("migrate-recovery") : $("migrate-pin")).focus();
+  });
+
+  $("login-forgot").addEventListener("click", function (e) {
+    e.preventDefault();
+    setError("login-error", "");
+    setError("recovery-error", "");
+    show("recovery-form");
+    $("recovery-username").focus();
+  });
+  $("recovery-back").addEventListener("click", function (e) {
+    e.preventDefault();
+    setError("recovery-error", "");
+    show("login-form");
+    $("login-username").focus();
+  });
+
+  $("setup-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("setup-submit");
+    setError("setup-error", "");
+    setBusy(btn, true, "Creating account…");
+    var r = await postJson("/api/setup", {
+      username: $("setup-username").value,
+      password: $("setup-password").value,
+      confirm: $("setup-confirm").value
     });
-  </script>
+    setBusy(btn, false);
+    if (r.ok) showRecovery(r.data.recoveryCode);
+    else setError("setup-error", r.data.error || "Could not create account.");
+  });
+
+  $("migrate-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("migrate-submit");
+    setError("migrate-error", "");
+    var body = {
+      username: $("migrate-username").value,
+      password: $("migrate-password").value,
+      confirm: $("migrate-confirm").value
+    };
+    if (migrationUsesRecovery) body.recoveryCode = $("migrate-recovery").value;
+    else body.pin = $("migrate-pin").value;
+    setBusy(btn, true, "Migrating…");
+    var r = await postJson("/api/auth/migrate", body);
+    setBusy(btn, false);
+    if (r.ok) showRecovery(r.data.recoveryCode);
+    else setError("migrate-error", r.data.error || "Incorrect PIN or recovery code.");
+  });
+
+  $("login-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("login-submit");
+    setError("login-error", "");
+    setBusy(btn, true, "Signing in…");
+    var r = await postJson("/api/login", {
+      username: $("login-username").value,
+      password: $("login-password").value
+    });
+    if (r.ok) { window.location.reload(); return; }
+    setBusy(btn, false);
+    setError("login-error", r.data.error || "Incorrect username or password.");
+  });
+
+  $("recovery-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    var btn = $("recovery-submit");
+    setError("recovery-error", "");
+    setBusy(btn, true, "Resetting…");
+    var r = await postJson("/api/auth/recovery", {
+      username: $("recovery-username").value,
+      recoveryCode: $("recovery-code-input").value,
+      password: $("recovery-password").value,
+      confirm: $("recovery-confirm").value
+    });
+    if (r.ok) { showRecovery(r.data.recoveryCode); setBusy(btn, false); return; }
+    setBusy(btn, false);
+    setError("recovery-error", r.data.error || "Invalid username or recovery code.");
+  });
+
+  $("copy-recovery").addEventListener("click", async function () {
+    var code = $("recovery-code").textContent || "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else {
+        var range = document.createRange();
+        range.selectNodeContents($("recovery-code"));
+        var sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand("copy");
+      }
+      $("copy-status").textContent = "Copied.";
+    } catch (e) {
+      $("copy-status").textContent = "Could not copy automatically — select the code and copy it manually.";
+    }
+  });
+  $("continue-btn").addEventListener("click", function () { window.location.reload(); });
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  }
+
+  (async function init() {
+    let session = null;
+    try {
+      var res = await fetch("/api/session");
+      if (res.ok) session = await res.json();
+    } catch (e) {}
+    if (!session) {
+      show("login-form");
+      setError("login-error", "Could not reach the server. Reload to try again.");
+      return;
+    }
+    if (session.authenticated && !session.needsMigration) { window.location.reload(); return; }
+    if (session.needsSetup) {
+      show("setup-form");
+      $("setup-username").focus();
+    } else if (session.needsMigration) {
+      show("migrate-form");
+      $("migrate-pin").focus();
+    } else {
+      show("login-form");
+      $("login-username").focus();
+    }
+  })();
+})();
+</script>
 </body>
 </html>`;
 }
+
 
 app.use(tokenAuth);
 app.use(tokenCacheHeaders);
@@ -1925,155 +2409,240 @@ app.post("/api/import/csv", (req, res) => {
   });
 });
 
-// --- Lock APIs ---
-
-app.get("/api/lock/status", (req, res) => {
-  db.get("SELECT locked FROM app_lock WHERE id = 1", (err, row) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    return res.json({ locked: row ? Boolean(row.locked) : false });
+// --- Account & auth APIs (Workspace-style username + password) ---
+app.get("/api/session", asyncHandler(async (req, res) => {
+  const user = await getAccountUser();
+  const legacyLock = user ? false : await hasLegacyLock();
+  const authenticated = sessionIsAuthenticated(req, user, legacyLock);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    needsSetup: !user && !legacyLock,
+    needsMigration: !user && legacyLock,
+    authenticated,
+    username: authenticated && user ? (user.username || null) : null,
+    // Public hint only; the username itself is never exposed before sign-in.
+    usernameRequired: Boolean(user && user.username),
+    csrfToken: authenticated ? (req.session.csrfToken || null) : null,
+    version: VERSION
   });
-});
+}));
 
-app.post("/api/lock/setup", (req, res) => {
-  const { pin } = req.body;
-  if (!pin || pin.length !== 6 || !/^\d{6}$/.test(pin)) {
-    return res.status(400).json({ error: "PIN must be exactly 6 digits." });
+app.post("/api/setup", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "setup")) return;
+  if (await getAccountUser()) return res.status(409).json({ error: "This app is already set up" });
+  if (await hasLegacyLock()) {
+    return res.status(409).json({ error: "This app has a legacy PIN lock. Migrate it to a username and password instead." });
   }
+  const nameCheck = auth.validateUsername(req.body.username);
+  if (!nameCheck.ok) return res.status(400).json({ error: nameCheck.error });
+  const pwCheck = auth.validatePassword(String(req.body.password || ""));
+  if (!pwCheck.ok) return res.status(400).json({ error: pwCheck.error });
+  const confirm = String(req.body.confirm || "");
+  if (pwCheck.password !== confirm) return res.status(400).json({ error: "Passwords do not match" });
 
-  // Refuse to overwrite an existing lock — otherwise an unauthenticated
-  // request could reset the PIN and take over the app while it is locked.
-  db.get("SELECT id FROM app_lock WHERE id = 1", (checkErr, existing) => {
-    if (checkErr) return res.status(500).json({ error: "DB error." });
-    if (existing) return res.status(409).json({ error: "App lock is already configured." });
-
-    const recoveryCode = generateRecoveryCode();
-    const pinResult = hashPinSecure(pin);
-    const recoveryResult = hashPinSecure(recoveryCode);
-
-    db.run(
-      "INSERT OR REPLACE INTO app_lock (id, pin_hash, pin_salt, recovery_hash, recovery_salt, locked) VALUES (1, ?, ?, ?, ?, 1)",
-      [pinResult.hash, pinResult.salt, recoveryResult.hash, recoveryResult.salt],
-      (err) => {
-        if (err) return res.status(500).json({ error: "Failed to setup lock." });
-        req.session.authenticated = true;
-        return res.json({ success: true, recoveryCode });
-      }
-    );
-  });
-});
-
-app.post("/api/lock/unlock", (req, res) => {
-  const { pin } = req.body;
-  if (!pin) return res.status(400).json({ error: "PIN required." });
-
-  // Rate limiting
-  const clientKey = `unlock:${req.ip}`;
-  if (!rateLimit(clientKey)) {
-    return res.status(429).json({ error: "Too many attempts. Please wait a minute." });
-  }
-
-  db.get("SELECT pin_hash, pin_salt FROM app_lock WHERE id = 1", (err, row) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    if (!row) return res.status(404).json({ error: "No lock configured." });
-
-    let valid = false;
-    if (row.pin_salt) {
-      // New secure hash
-      valid = verifyPin(pin, row.pin_hash, row.pin_salt);
-    } else {
-      // Legacy unsalted hash — verify and migrate
-      valid = (hashPinLegacy(pin) === row.pin_hash);
-      if (valid) {
-        // Migrate to secure hash on successful unlock
-        const newResult = hashPinSecure(pin);
-        db.run("UPDATE app_lock SET pin_hash = ?, pin_salt = ? WHERE id = 1", [newResult.hash, newResult.salt]);
-      }
-    }
-
-    if (!valid) {
-      return res.status(401).json({ error: "Incorrect PIN." });
-    }
-    req.session.authenticated = true;
-    return res.json({ success: true });
-  });
-});
-
-app.post("/api/lock/disable", (req, res) => {
-  const { pin } = req.body;
-  if (!pin) return res.status(400).json({ error: "PIN required." });
-
-  // Rate limiting
-  const clientKey = `disable:${req.ip}`;
-  if (!rateLimit(clientKey)) {
-    return res.status(429).json({ error: "Too many attempts. Please wait a minute." });
-  }
-
-  db.get("SELECT pin_hash, pin_salt FROM app_lock WHERE id = 1", (err, row) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    if (!row) return res.status(404).json({ error: "No lock configured." });
-
-    let valid = false;
-    if (row.pin_salt) {
-      valid = verifyPin(pin, row.pin_hash, row.pin_salt);
-    } else {
-      valid = (hashPinLegacy(pin) === row.pin_hash);
-    }
-
-    if (!valid) {
-      return res.status(401).json({ error: "Incorrect PIN." });
-    }
-    db.run("DELETE FROM app_lock WHERE id = 1", (delErr) => {
-      if (delErr) return res.status(500).json({ error: "Failed to disable lock." });
-      return res.json({ success: true });
+  const passwordHash = await hashPassword(pwCheck.password);
+  const recoveryCode = generateRecoveryCode();
+  const recoveryHash = await hashPassword(recoveryCode);
+  const now = new Date().toISOString();
+  try {
+    await withAuthTransaction(async (tx) => {
+      const existingUser = await dbGetAsync(tx, "SELECT id FROM users LIMIT 1");
+      if (existingUser) { const err = new Error("exists"); err.code = "AUTH_EXISTS"; throw err; }
+      const lock = await dbGetAsync(tx, "SELECT id FROM app_lock WHERE id = 1");
+      if (lock) { const err = new Error("legacy"); err.code = "AUTH_LEGACY"; throw err; }
+      await dbRunAsync(tx, "INSERT INTO users (username, password_hash, recovery_hash, created_at) VALUES (?, ?, ?, ?)",
+        [nameCheck.username, passwordHash, recoveryHash, now]);
     });
-  });
-});
-
-app.post("/api/lock/recovery", (req, res) => {
-  const { code } = req.body;
-  if (!code) return res.status(400).json({ error: "Recovery code required." });
-
-  // Rate limiting
-  const clientKey = `recovery:${req.ip}`;
-  if (!rateLimit(clientKey)) {
-    return res.status(429).json({ error: "Too many attempts. Please wait a minute." });
+  } catch (e) {
+    if (e.code === "AUTH_EXISTS") return res.status(409).json({ error: "This app is already set up" });
+    if (e.code === "AUTH_LEGACY") return res.status(409).json({ error: "This app has a legacy PIN lock. Migrate it to a username and password instead." });
+    throw e;
   }
+  const user = await getAccountUser();
+  await regenerateSession(req);
+  req.session.userId = user.id;
+  await saveSession(req);
+  res.json({ ok: true, recoveryCode });
+}));
 
-  db.get("SELECT recovery_hash, recovery_salt FROM app_lock WHERE id = 1", (err, row) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    if (!row) return res.status(404).json({ error: "No lock configured." });
+app.post("/api/login", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "login")) return;
+  const user = await getAccountUser();
+  const password = String(req.body.password || "");
+  // Always run bcrypt (dummy hash when no account exists) and username
+  // comparison so setup state and wrong-field timing do not leak.
+  const passwordOk = await comparePassword(password, user ? user.password_hash : DUMMY_HASH);
+  const withinLimit = auth.passwordWithinBcryptLimit(password);
+  const usernameOk = user && user.username
+    ? auth.usernameMatches(req.body.username, user.username)
+    : (auth.usernameMatches(req.body.username, "not-a-real-user"), false);
+  if (!user || !passwordOk || !withinLimit || !usernameOk) {
+    return res.status(401).json({ error: "Incorrect username or password" });
+  }
+  await regenerateSession(req);
+  req.session.userId = user.id;
+  await saveSession(req);
+  res.json({ ok: true });
+}));
 
-    const codeUpper = code.toUpperCase();
-    let valid = false;
-    if (row.recovery_salt) {
-      valid = verifyPin(codeUpper, row.recovery_hash, row.recovery_salt);
-    } else {
-      valid = (hashPinLegacy(codeUpper) === row.recovery_hash);
-    }
-
-    if (!valid) {
-      return res.status(401).json({ error: "Invalid recovery code." });
-    }
-    req.session.authenticated = true;
-    db.run("DELETE FROM app_lock WHERE id = 1", (delErr) => {
-      if (delErr) return res.status(500).json({ error: "Failed to recover." });
-      return res.json({ success: true });
-    });
+app.post("/api/logout", (req, res) => {
+  req.session.destroy((err) => {
+    if (err) return res.status(500).json({ error: "Failed to logout." });
+    res.clearCookie("connect.sid");
+    return res.json({ ok: true });
   });
 });
+
+app.post("/api/password", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "password")) return;
+  const user = await getAccountUser();
+  const current = String(req.body.current_password !== undefined ? req.body.current_password : (req.body.currentPassword || ""));
+  const nextRaw = String(req.body.new_password !== undefined ? req.body.new_password : (req.body.newPassword || ""));
+  const nextCheck = auth.validatePassword(nextRaw);
+  if (!nextCheck.ok) return res.status(400).json({ error: nextCheck.error });
+  const confirm = String(req.body.confirm_password !== undefined ? req.body.confirm_password : (req.body.confirmPassword || ""));
+  if (nextCheck.password !== confirm) return res.status(400).json({ error: "Passwords do not match" });
+  const currentOk = auth.passwordWithinBcryptLimit(current)
+    && await comparePassword(current, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !currentOk) return res.status(400).json({ error: "Current password is incorrect" });
+  const hash = await hashPassword(nextCheck.password);
+  await withAuthTransaction(async (tx) => {
+    await dbRunAsync(tx, "UPDATE users SET password_hash = ? WHERE id = ?", [hash, user.id]);
+    // A password change signs out every other browser; the current session stays.
+    await dbRunAsync(tx, "DELETE FROM sessions WHERE sid_hash <> ?", [SqliteSessionStore.key(req.sessionID)]);
+  });
+  res.json({ ok: true });
+}));
+
+app.post("/api/account/username", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "username")) return;
+  const nameCheck = auth.validateUsername(req.body.username);
+  if (!nameCheck.ok) return res.status(400).json({ error: nameCheck.error });
+  const current = String(req.body.currentPassword !== undefined ? req.body.currentPassword : (req.body.current_password || ""));
+  const user = await getAccountUser();
+  const currentOk = auth.passwordWithinBcryptLimit(current)
+    && await comparePassword(current, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !currentOk) return res.status(400).json({ error: "Current password is incorrect" });
+  await dbRunAsync(db, "UPDATE users SET username = ? WHERE id = ?", [nameCheck.username, user.id]);
+  res.json({ ok: true, username: nameCheck.username });
+}));
+
+app.post("/api/account/recovery-code", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "recovery-code")) return;
+  const current = String(req.body.currentPassword !== undefined ? req.body.currentPassword : (req.body.current_password || ""));
+  const user = await getAccountUser();
+  const currentOk = auth.passwordWithinBcryptLimit(current)
+    && await comparePassword(current, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !currentOk) return res.status(400).json({ error: "Current password is incorrect" });
+  const recoveryCode = generateRecoveryCode();
+  const recoveryHash = await hashPassword(recoveryCode);
+  await dbRunAsync(db, "UPDATE users SET recovery_hash = ? WHERE id = ?", [recoveryHash, user.id]);
+  res.json({ ok: true, recoveryCode });
+}));
+
+// One-time in-browser migration from the legacy PIN lock to an account.
+// PIN/recovery verification uses the old app_lock hashes (PBKDF2 or legacy
+// SHA-256). The user row and deletion of the lock row commit atomically.
+app.post("/api/auth/migrate", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "migrate")) return;
+  if (await getAccountUser()) return res.status(409).json({ error: "This app is already migrated" });
+  const lockRow = await dbGetAsync(db, "SELECT pin_hash, pin_salt, recovery_hash, recovery_salt FROM app_lock WHERE id = 1");
+  if (!lockRow) return res.status(409).json({ error: "No legacy PIN lock found to migrate." });
+  const pin = typeof req.body.pin === "string" ? req.body.pin : "";
+  const recoveryCode = auth.normalizeRecoveryCode(req.body.recoveryCode !== undefined ? req.body.recoveryCode : (req.body.code || ""));
+  if (!pin && !recoveryCode) return res.status(400).json({ error: "Enter your current PIN or recovery code." });
+  let credentialOk = false;
+  if (pin) credentialOk = verifyLegacySecret(pin, lockRow.pin_hash, lockRow.pin_salt);
+  else credentialOk = verifyLegacySecret(recoveryCode, lockRow.recovery_hash, lockRow.recovery_salt);
+  if (!credentialOk) return res.status(401).json({ error: "Incorrect PIN or recovery code." });
+
+  const nameCheck = auth.validateUsername(req.body.username);
+  if (!nameCheck.ok) return res.status(400).json({ error: nameCheck.error });
+  const pwCheck = auth.validatePassword(String(req.body.password || ""));
+  if (!pwCheck.ok) return res.status(400).json({ error: pwCheck.error });
+  const confirm = String(req.body.confirm || "");
+  if (pwCheck.password !== confirm) return res.status(400).json({ error: "Passwords do not match" });
+
+  const passwordHash = await hashPassword(pwCheck.password);
+  const newRecoveryCode = generateRecoveryCode();
+  const recoveryHash = await hashPassword(newRecoveryCode);
+  const now = new Date().toISOString();
+  try {
+    await withAuthTransaction(async (tx) => {
+      const existingUser = await dbGetAsync(tx, "SELECT id FROM users LIMIT 1");
+      if (existingUser) { const err = new Error("exists"); err.code = "AUTH_EXISTS"; throw err; }
+      const currentLock = await dbGetAsync(tx, "SELECT id FROM app_lock WHERE id = 1");
+      if (!currentLock) { const err = new Error("gone"); err.code = "AUTH_GONE"; throw err; }
+      await dbRunAsync(tx, "INSERT INTO users (username, password_hash, recovery_hash, created_at) VALUES (?, ?, ?, ?)",
+        [nameCheck.username, passwordHash, recoveryHash, now]);
+      await dbRunAsync(tx, "DELETE FROM app_lock WHERE id = 1");
+    });
+  } catch (e) {
+    if (e.code === "AUTH_EXISTS") return res.status(409).json({ error: "This app is already migrated" });
+    if (e.code === "AUTH_GONE") return res.status(401).json({ error: "Incorrect PIN or recovery code." });
+    throw e;
+  }
+  const user = await getAccountUser();
+  await regenerateSession(req);
+  req.session.userId = user.id;
+  await saveSession(req);
+  res.json({ ok: true, recoveryCode: newRecoveryCode });
+}));
+
+// Forgot password: username + recovery code + new password. Rotates the
+// recovery code, invalidates other sessions, and signs this browser in.
+app.post("/api/auth/recovery", asyncHandler(async (req, res) => {
+  if (credentialBlocked(req, res, "recovery")) return;
+  const user = await getAccountUser();
+  const username = String(req.body.username || "");
+  const recoveryCode = auth.normalizeRecoveryCode(req.body.recoveryCode !== undefined ? req.body.recoveryCode : (req.body.code || ""));
+  const pwRaw = String(req.body.password !== undefined ? req.body.password : (req.body.new_password || ""));
+  const pwCheck = auth.validatePassword(pwRaw);
+  if (!pwCheck.ok) return res.status(400).json({ error: pwCheck.error });
+  const confirm = String(req.body.confirm !== undefined ? req.body.confirm : (req.body.confirm_password || ""));
+  if (pwCheck.password !== confirm) return res.status(400).json({ error: "Passwords do not match" });
+
+  if (!user) {
+    await comparePassword(recoveryCode || "x", DUMMY_HASH);
+    auth.usernameMatches(username, "not-a-real-user");
+    return res.status(401).json({ error: "Invalid username or recovery code." });
+  }
+  const codeOk = user.recovery_hash
+    ? await comparePassword(recoveryCode, user.recovery_hash)
+    : (await comparePassword(recoveryCode, DUMMY_HASH), false);
+  const usernameOk = auth.usernameMatches(username, user.username || "");
+  if (!codeOk || !usernameOk) return res.status(401).json({ error: "Invalid username or recovery code." });
+
+  const passwordHash = await hashPassword(pwCheck.password);
+  const newRecoveryCode = generateRecoveryCode();
+  const newRecoveryHash = await hashPassword(newRecoveryCode);
+  let updated = false;
+  await withAuthTransaction(async (tx) => {
+    const result = await dbRunAsync(tx, "UPDATE users SET password_hash = ?, recovery_hash = ? WHERE id = ? AND recovery_hash = ?",
+      [passwordHash, newRecoveryHash, user.id, user.recovery_hash]);
+    if (!result.changes) return;
+    updated = true;
+    // Invalidate every other browser; this browser gets a fresh session below.
+    await dbRunAsync(tx, "DELETE FROM sessions WHERE sid_hash <> ?", [SqliteSessionStore.key(req.sessionID)]);
+  });
+  if (!updated) return res.status(401).json({ error: "Invalid username or recovery code." });
+  await regenerateSession(req);
+  req.session.userId = user.id;
+  await saveSession(req);
+  res.json({ ok: true, recoveryCode: newRecoveryCode });
+}));
 
 // --- Personal access token management (session-only, Work item 5) ---
 function requireTokenManager(req, res, cb) {
-  db.get("SELECT id FROM app_lock WHERE id = 1", (err, row) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    if (!row) {
-      return res.status(403).json({ error: "Set up the app lock before managing API tokens." });
+  getAccountUser().then((user) => {
+    if (!user) {
+      return res.status(403).json({ error: "Set up your account before managing API tokens." });
     }
-    if (!req.session || req.session.authenticated !== true) {
-      return res.status(401).json({ error: "Unauthorized. Please unlock the app first." });
+    if (!sessionIsAuthenticated(req, user, false)) {
+      return res.status(401).json({ error: "Unauthorized. Please sign in first." });
     }
     cb();
-  });
+  }).catch(() => res.status(500).json({ error: "DB error" }));
 }
 
 app.get("/api/tokens", (req, res) => {

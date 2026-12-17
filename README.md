@@ -1,8 +1,8 @@
-# Spend Less v4.13.0
+# Spend Less v5.0.0
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
 
-## What's New in v4.13.0
+## What's New in v5.0.0
 
 ### Account Sign-In Replaces the PIN Lock
 

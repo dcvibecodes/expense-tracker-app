@@ -374,7 +374,7 @@ This release removes the recurring expense notification system and the "copy exp
 - The "Repeat Last Month" endpoints (which had no UI and were dead code)
 - The two related FAQ entries ("How do I copy an expense to future months?" and "What are the Notifications for?")
 
-**What's unchanged:** Your expense data, categories, settings, and the Quick Notes scratchpad are all untouched. The empty `notifications` table in existing databases is left in place (harmless) and is no longer created for new installs.
+**What's unchanged:** Your expense data, categories, and settings are all untouched. The empty `notifications` table in existing databases is left in place (harmless) and is no longer created for new installs.
 
 ## What's New in v3.19.2
 
@@ -549,13 +549,8 @@ This release removes the recurring expense notification system and the "copy exp
 - **CSV export** — notes included as a "Note" column in exported CSV files
 - **Non-destructive migration** — adds a `note` column to the expenses table; existing data is untouched
 
-### Quick Notes (Scratchpad)
-- **Header icon** — document icon in the app header opens a slide-out scratchpad panel (same pattern as notifications)
-- **Single persistent textarea** — one scratchpad for jotting down reminders, budget goals, or anything to remember later
-- **Saved in the database** — persists across sessions, browsers, and devices (stored in the settings table)
-- **Ctrl+Enter to save** — keyboard shortcut for quick saves; "Saved ✓" confirmation shown
-- **10,000 character limit** — plenty of room for free-form notes
-- **Mutually exclusive panels** — opening scratchpad closes notifications and vice versa
+### Quick Notes (Scratchpad) — removed
+- This header scratchpad was removed in a later release along with the rest of the header bar. Its text is left untouched in the `settings` table, and the `/api/scratchpad` endpoints no longer exist.
 
 ## What's New in v3.8.0
 
@@ -703,7 +698,6 @@ Recurring series set up before this update will not automatically generate notif
 
 - **Add expenses** — date, details (with smart autocomplete + auto-category), category, amount, optional note
 - **Per-expense notes** — attach a note to any expense; view/edit via the 📝 button in the actions column
-- **Quick Notes scratchpad** — persistent scratchpad accessible from the header for general reminders and budget goals
 - **Forecast** — project monthly cash flow with income and expense rows in a spreadsheet-style inline-editable grid; running cumulative balance
 - **Multi-currency** — set base currency, define exchange rates, toggle abroad mode when traveling; amounts auto-convert and display with correct currency symbol
 - **Monthly summary** — color-coded category totals with rounded amounts at a glance

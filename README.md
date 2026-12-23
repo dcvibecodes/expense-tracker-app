@@ -1,6 +1,10 @@
-# Spend Less v5.1.0
+# Spend Less v5.1.1
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
+
+## What's New in v5.1.1
+
+- **Version bump for update-prompt verification** — No visible or functional changes; this release only advances the version so open v5.1.0 pages can detect the newer server version and show the in-app update prompt.
 
 ## What's New in v5.1.0
 

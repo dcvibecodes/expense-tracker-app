@@ -195,6 +195,21 @@ test("failed login attempts are counted per client when TRUST_PROXY=1", async ()
   } finally { await stopServer(srv); }
 });
 
+test("forecast tab visibility setting defaults on, saves, and rejects bad values", async () => {
+  const p = port();
+  const srv = await startServer({ dataDir: tmpDir(), port: p });
+  try {
+    const c = await new Client(p).init();
+    await setupAccount(c);
+    assert.equal((await c.req("GET", "/api/settings")).json.forecast_visible, "true", "shown by default");
+    assert.equal((await c.req("PUT", "/api/settings", { forecast_visible: false })).status, 200);
+    assert.equal((await c.req("GET", "/api/settings")).json.forecast_visible, "false", "hidden after saving false");
+    assert.equal((await c.req("PUT", "/api/settings", { forecast_visible: "maybe" })).status, 400, "rejects invalid value");
+    assert.equal((await c.req("PUT", "/api/settings", { forecast_visible: true })).status, 200);
+    assert.equal((await c.req("GET", "/api/settings")).json.forecast_visible, "true", "shown again after saving true");
+  } finally { await stopServer(srv); }
+});
+
 test("session cookie is Secure only when asked, and only over HTTPS with COOKIE_SECURE=auto", async () => {
   const cookieFor = async (env, headers) => {
     const p = port();

@@ -13,6 +13,7 @@ const ICON = {
 let categories = []; // loaded from server
 let dateFormat = "MM/DD/YYYY"; // configurable date display format
 let baseCurrency = "INR"; // configurable base currency
+let forecastVisible = true; // whether the Forecast tab is shown in navigation
 let currencyRates = []; // loaded from server
 let abroadMode = { active: false, currency: "" }; // loaded from server
 let entryCurrency = "abroad"; // per-entry override for the Add form: "abroad" | "home"
@@ -2780,9 +2781,55 @@ async function loadDateFormatSetting() {
         try { abroadMode = JSON.parse(data.abroad_mode); } catch { abroadMode = { active: false, currency: "" }; }
         updateAbroadUI();
       }
+      if (data.forecast_visible !== undefined) {
+        forecastVisible = data.forecast_visible !== "false";
+        applyForecastVisibility();
+      }
     }
   } catch {}
 }
+
+// ===== FORECAST TAB VISIBILITY =====
+function applyForecastVisibility() {
+  const btn = document.querySelector('.bottom-nav-btn[data-tab="forecast"]');
+  const tab = document.getElementById("tab-forecast");
+  if (btn) btn.classList.toggle("tab-hidden", !forecastVisible);
+  if (tab) tab.classList.toggle("tab-hidden", !forecastVisible);
+  document.querySelectorAll("#forecast-visibility-toggle-row .theme-option-btn").forEach(b => {
+    b.classList.toggle("active", (b.dataset.forecastVisible === "true") === forecastVisible);
+  });
+  if (!forecastVisible && btn && btn.classList.contains("active")) {
+    switchToTab("tracker");
+  }
+}
+
+document.querySelectorAll("#forecast-visibility-toggle-row .theme-option-btn").forEach(btn => {
+  btn.addEventListener("click", async function() {
+    const show = this.dataset.forecastVisible === "true";
+    const msg = document.getElementById("forecast-visibility-message");
+    try {
+      const res = await safeFetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forecast_visible: show })
+      });
+      if (res.ok) {
+        forecastVisible = show;
+        applyForecastVisibility();
+        msg.textContent = show ? "Forecast tab shown." : "Forecast tab hidden.";
+        msg.className = "form-msg success";
+        setTimeout(() => { msg.textContent = ""; msg.className = "form-msg"; }, 3000);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        msg.textContent = err.error || "Failed to save.";
+        msg.className = "form-msg error";
+      }
+    } catch {
+      msg.textContent = "Failed to save.";
+      msg.className = "form-msg error";
+    }
+  });
+});
 
 document.getElementById("settings-date-format-save").addEventListener("click", async function() {
   const btn = this;

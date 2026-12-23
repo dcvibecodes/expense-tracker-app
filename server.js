@@ -96,6 +96,13 @@ db.serialize(() => {
     }
   });
 
+  // Seed default forecast_visible setting (Forecast tab shown)
+  db.get("SELECT value FROM settings WHERE key = 'forecast_visible'", (err, row) => {
+    if (!err && !row) {
+      db.run("INSERT INTO settings (key, value) VALUES ('forecast_visible', 'true')");
+    }
+  });
+
   // Currency rates table
   db.run(`
     CREATE TABLE IF NOT EXISTS currency_rates (
@@ -2717,12 +2724,13 @@ app.get("/api/settings", (req, res) => {
     if (!result.date_format) result.date_format = "MM/DD/YYYY";
     if (!result.base_currency) result.base_currency = "INR";
     if (!result.abroad_mode) result.abroad_mode = JSON.stringify({ active: false, currency: "" });
+    if (result.forecast_visible === undefined) result.forecast_visible = "true";
     res.json(result);
   });
 });
 
 app.put("/api/settings", (req, res) => {
-  const { date_format, base_currency, abroad_mode } = req.body;
+  const { date_format, base_currency, abroad_mode, forecast_visible } = req.body;
   const updates = [];
 
   if (date_format !== undefined) {
@@ -2755,6 +2763,13 @@ app.put("/api/settings", (req, res) => {
       return res.status(400).json({ error: "Invalid abroad_mode." });
     }
     updates.push(["abroad_mode", JSON.stringify(abroad_mode)]);
+  }
+
+  if (forecast_visible !== undefined) {
+    if (typeof forecast_visible !== "boolean" && forecast_visible !== "true" && forecast_visible !== "false") {
+      return res.status(400).json({ error: "Invalid forecast_visible." });
+    }
+    updates.push(["forecast_visible", String(forecast_visible)]);
   }
 
   if (updates.length === 0) {

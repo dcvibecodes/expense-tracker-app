@@ -617,6 +617,163 @@ test("protection matrix: unauth API 401, browser gets sign-in page, tokens keep 
   } finally { await stopServer(srv); }
 });
 
+test("token revoke returns revoked_at and DELETE permanently removes only revoked tokens (session + CSRF only)", async () => {
+  const p = port();
+  const dataDir = tmpDir();
+  const srv = await startServer({ dataDir, port: p });
+  try {
+    const owner = new Client(p);
+    await setupAccount(owner);
+    const cats = (await owner.req("GET", "/api/categories")).json;
+    const readTok = await owner.req("POST", "/api/tokens", { name: "read-agent", profile: "read" });
+    assert.equal(readTok.status, 201, readTok.text);
+    const writeTok = await owner.req("POST", "/api/tokens", { name: "write-agent", profile: "write" });
+    assert.equal(writeTok.status, 201, writeTok.text);
+
+    const tokenReq = (raw, method, url, body, extraHeaders = {}) => fetch(`http://127.0.0.1:${p}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${raw}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...extraHeaders,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+    // Seed an idempotency key for the write token so DELETE cleanup can be verified.
+    const created = await tokenReq(writeTok.json.token, "POST", "/api/expenses",
+      { date: "2026-03-05", details: "Token cleanup check", category: cats[0].name, amount: 42 },
+      { "Idempotency-Key": "cleanup-key-1" });
+    assert.equal(created.status, 201, JSON.stringify(created));
+    let db = openDb(dataDir);
+    try {
+      assert.equal((await dbAll(db, "SELECT token_id FROM idempotency_keys WHERE token_id = ?", [writeTok.json.id])).length, 1);
+    } finally { await dbClose(db); }
+
+    // Active tokens cannot be deleted; missing and non-numeric ids are 404.
+    const activeDelete = await owner.req("DELETE", `/api/tokens/${writeTok.json.id}`);
+    assert.equal(activeDelete.status, 409, activeDelete.text);
+    assert.match(activeDelete.json.error, /Revoke the token first/i);
+    assert.equal((await owner.req("DELETE", "/api/tokens/999999")).status, 404);
+    assert.equal((await owner.req("DELETE", "/api/tokens/not-a-number")).status, 404);
+
+    // Session + CSRF only: no session -> 401, missing CSRF -> 403, bearer -> 403.
+    assert.equal((await new Client(p).req("DELETE", `/api/tokens/${writeTok.json.id}`)).status, 401);
+    const noCsrf = await fetch(`http://127.0.0.1:${p}/api/tokens/${writeTok.json.id}`, {
+      method: "DELETE",
+      headers: { Cookie: owner.cookie },
+    });
+    assert.equal(noCsrf.status, 403);
+    const bearerDelete = await tokenReq(writeTok.json.token, "DELETE", `/api/tokens/${readTok.json.id}`);
+    assert.equal(bearerDelete.status, 403, JSON.stringify(bearerDelete));
+    assert.equal((await tokenReq(readTok.json.token, "DELETE", `/api/tokens/${writeTok.json.id}`)).status, 403);
+
+    // Revoke returns the server timestamp and is reflected in the list.
+    const revokeRead = await owner.req("POST", `/api/tokens/${readTok.json.id}/revoke`);
+    assert.equal(revokeRead.status, 200, revokeRead.text);
+    assert.equal(revokeRead.json.success, true);
+    assert.equal(typeof revokeRead.json.revoked_at, "string");
+    assert.ok(!Number.isNaN(Date.parse(revokeRead.json.revoked_at)));
+    assert.equal((await owner.req("POST", `/api/tokens/${readTok.json.id}/revoke`)).status, 404);
+    const listed = (await owner.req("GET", "/api/tokens")).json.tokens;
+    assert.equal(listed.find((t) => t.id === readTok.json.id).revoked_at, revokeRead.json.revoked_at);
+
+    // Revoked write token can no longer authenticate; then delete removes row + idempotency keys.
+    const revokeWrite = await owner.req("POST", `/api/tokens/${writeTok.json.id}/revoke`);
+    assert.equal(revokeWrite.status, 200, revokeWrite.text);
+    assert.ok(!Number.isNaN(Date.parse(revokeWrite.json.revoked_at)));
+    assert.equal((await tokenReq(writeTok.json.token, "GET", "/api/expenses")).status, 401);
+    const deleted = await owner.req("DELETE", `/api/tokens/${writeTok.json.id}`);
+    assert.equal(deleted.status, 200, deleted.text);
+    assert.equal(deleted.json.ok, true);
+    assert.equal(deleted.json.id, writeTok.json.id);
+    assert.equal((await owner.req("DELETE", `/api/tokens/${writeTok.json.id}`)).status, 404);
+    assert.ok(!(await owner.req("GET", "/api/tokens")).json.tokens.some((t) => t.id === writeTok.json.id));
+    db = openDb(dataDir);
+    try {
+      assert.equal((await dbAll(db, "SELECT id FROM personal_access_tokens WHERE id = ?", [writeTok.json.id])).length, 0);
+      assert.equal((await dbAll(db, "SELECT token_id FROM idempotency_keys WHERE token_id = ?", [writeTok.json.id])).length, 0);
+    } finally { await dbClose(db); }
+
+    // Deleting the revoked read token also succeeds.
+    const deletedRead = await owner.req("DELETE", `/api/tokens/${readTok.json.id}`);
+    assert.equal(deletedRead.status, 200, deletedRead.text);
+    assert.equal(deletedRead.json.id, readTok.json.id);
+  } finally { await stopServer(srv); }
+});
+
+test("token scope audit: read stays read-only, opt-in write keeps expense create/edit/delete, management stays session-only", async () => {
+  const p = port();
+  const srv = await startServer({ dataDir: tmpDir(), port: p });
+  try {
+    const owner = new Client(p);
+    await setupAccount(owner);
+    const cats = (await owner.req("GET", "/api/categories")).json;
+    const readTok = await owner.req("POST", "/api/tokens", { name: "read-only", profile: "read" });
+    const writeTok = await owner.req("POST", "/api/tokens", { name: "writer", profile: "write" });
+    assert.equal(readTok.status, 201, readTok.text);
+    assert.equal(writeTok.status, 201, writeTok.text);
+    assert.equal(readTok.json.profile, "read");
+    assert.equal(writeTok.json.profile, "write");
+
+    const tokenReq = (raw, method, url, body, extraHeaders = {}) => fetch(`http://127.0.0.1:${p}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${raw}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...extraHeaders,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
+
+    // Read profile: reads work, every expense write/delete is denied.
+    const created = await tokenReq(writeTok.json.token, "POST", "/api/expenses",
+      { date: "2026-03-05", details: "Scope CRUD", category: cats[0].name, amount: 19.5 },
+      { "Idempotency-Key": "scope-crud-1" });
+    assert.equal(created.status, 201, JSON.stringify(created));
+    const expenseId = created.json.id;
+    const list = await tokenReq(readTok.json.token, "GET", "/api/expenses?year=all");
+    assert.equal(list.status, 200);
+    assert.ok(list.json.some((e) => e.id === expenseId));
+    assert.equal((await tokenReq(readTok.json.token, "GET", `/api/expenses/${expenseId}`)).status, 200);
+    assert.equal((await tokenReq(readTok.json.token, "POST", "/api/expenses",
+      { date: "2026-03-05", details: "Denied", category: cats[0].name, amount: 1 },
+      { "Idempotency-Key": "read-write-deny" })).status, 403);
+    assert.equal((await tokenReq(readTok.json.token, "PUT", `/api/expenses/${expenseId}`,
+      { date: "2026-03-05", details: "Denied", category: cats[0].name, amount: 1 })).status, 403);
+    assert.equal((await tokenReq(readTok.json.token, "DELETE", `/api/expenses/${expenseId}`)).status, 403);
+
+    // Write profile: edit + delete still work (existing behavior unchanged).
+    const edited = await tokenReq(writeTok.json.token, "PUT", `/api/expenses/${expenseId}`,
+      { date: "2026-03-05", details: "Scope CRUD edited", category: cats[0].name, amount: 21 });
+    assert.equal(edited.status, 200, JSON.stringify(edited));
+    assert.equal((await tokenReq(readTok.json.token, "GET", `/api/expenses/${expenseId}`)).json.details, "Scope CRUD edited");
+    const deleted = await tokenReq(writeTok.json.token, "DELETE", `/api/expenses/${expenseId}`);
+    assert.equal(deleted.status, 200, JSON.stringify(deleted));
+    assert.equal((await tokenReq(writeTok.json.token, "GET", `/api/expenses/${expenseId}`)).status, 404);
+
+    // Neither profile can reach token management or other session-only writes.
+    for (const raw of [readTok.json.token, writeTok.json.token]) {
+      for (const [method, url, body] of [
+        ["POST", "/api/tokens", { name: "nope", profile: "write" }],
+        ["POST", `/api/tokens/${writeTok.json.id}/revoke`],
+        ["DELETE", `/api/tokens/${writeTok.json.id}`],
+        ["PUT", "/api/settings", { base_currency: "USD" }],
+        ["POST", "/api/categories", { name: "hack", color: "#000000" }],
+        ["POST", "/api/import/csv", { csv: "Date,Details,Category,Amount\n" }],
+        ["PATCH", "/api/expenses/batch", { oldDetails: "a", newDetails: "b" }],
+      ]) {
+        const r = await tokenReq(raw, method, url, body);
+        assert.equal(r.status, 403, `${method} ${url} should be 403 for token, got ${r.status}`);
+      }
+    }
+    const after = (await owner.req("GET", "/api/tokens")).json.tokens;
+    assert.ok(after.find((t) => t.id === writeTok.json.id && !t.revoked_at), "write token stayed active");
+    // Profile validation is still read/write only (no new permission widening).
+    assert.equal((await owner.req("POST", "/api/tokens", { name: "bad", profile: "admin" })).status, 400);
+  } finally { await stopServer(srv); }
+});
+
 test("personal access tokens keep working through PIN-to-account migration", async () => {
   const p = port();
   const dataDir = tmpDir();

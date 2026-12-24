@@ -1,10 +1,15 @@
-# Spend Less v5.1.1
+# Spend Less v5.2.0
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
 
+## What's New in v5.2.0
+
+- **Update prompt hardening** — Reload now performs a cache-busted `location.replace()` with a `_spendless_reload` URL param (cleaned from the URL on boot), registers `/sw.js?v=<version>` with `SKIP_WAITING` and controller handling, and shows **Reloading…** on both the dialog button and the floating **Update ready — Reload** pill. A 5s watchdog restores the dialog, pill and buttons (and the URL param) if navigation stalls, without losing update readiness. Service worker cache bumped to `spend-less-v13`.
+- **API token lifecycle + Settings cleanup** — Revoked tokens can now be permanently deleted with `DELETE /api/tokens/:id` (signed-in owner session + CSRF only; active tokens return `409 Revoke the token first`; missing tokens `404`; `idempotency_keys` rows for the token are removed). Revoke returns the server `revoked_at`. Settings → API Tokens now shows compact rows (active first, muted revoked group below), two-step inline Revoke / Delete permanently (4s confirm reset), optimistic row updates with inline errors, a separate create block with the one-time secret, and a loading state with Retry that never blocks Settings. Expense CRUD permissions are unchanged: `read` stays read-only and the opt-in `write` profile keeps create/edit/delete for single expenses. Tests: 26 passing.
+
 ## What's New in v5.1.1
 
-- **Version bump for update-prompt verification** — No visible or functional changes; this release only advances the version so open v5.1.0 pages can detect the newer server version and show the in-app update prompt.
+- **Version bump for update-prompt verification** — advances the version so open v5.1.0 pages can detect the newer server version and show the in-app update prompt.
 
 ## What's New in v5.1.0
 
@@ -89,7 +94,7 @@ Personal expense tracking PWA with SQLite database. Part of a unified suite with
 - `write` adds: `POST /api/expenses` (requires `Idempotency-Key`), `PUT /api/expenses/:id`, `DELETE /api/expenses/:id`.
 - Always denied for tokens (403): `/api/csrf-token`, `/api/session`, all `/api/setup`, `/api/login`, `/api/logout`, `/api/password`, `/api/account/*`, `/api/auth/*`, all `/api/tokens*`, `PATCH /api/expenses/batch*`, category writes, `PUT /api/settings`, currency-rate writes, `POST /api/import/csv`, all `/api/extrapolate/*`.
 - Idempotency: send `Idempotency-Key: <1-200 chars>` (header, or `idempotency_key` body fallback). Payload fingerprint is canonical JSON with numeric normalization for `amount`, `original_amount`, `exchange_rate` only. Same key + same payload → `200 deduplicated:true` (one row total, safe for concurrent retries). Same key + different payload → `409`. Deleted-resource replay → `200 { id, deduplicated:true, deleted:true }`, no new row. Failures between claim and insert leave no claim and no expense, so the key can be retried.
-- Token management (signed-in browser session only, account must be configured): `GET /api/tokens`, `POST /api/tokens { name?, profile? }` → `201 { id, name, profile, token, created_at }` (raw shown once), `POST /api/tokens/:id/revoke`.
+- Token management (signed-in browser session only, account must be configured): `GET /api/tokens`, `POST /api/tokens { name?, profile? }` → `201 { id, name, profile, token, created_at }` (raw shown once), `POST /api/tokens/:id/revoke` → `{ success: true, ok: true, revoked_at }`, `DELETE /api/tokens/:id` (revoked tokens only → `{ ok: true, id }`; active → `409 Revoke the token first`; missing → `404`).
 - Rate limits: valid tokens `300/hour` per token → `429 { error: "Token rate limit reached. Slow down and try again later." }`; invalid-token attempts `60/hour` per IP.
 - HTTPS note: tokens are bearer secrets — only use over HTTPS in production.
 - Agent rule: a token profile is technical capability, not permission — only create, edit, or delete entries the owner has explicitly instructed, and never invent operations on your own.

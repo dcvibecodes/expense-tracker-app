@@ -2712,12 +2712,36 @@ app.post("/api/tokens/:id/revoke", (req, res) => {
     const idStr = req.params.id;
     if (!/^\d+$/.test(idStr)) return res.status(404).json({ error: "Token not found." });
     const id = Number(idStr);
+    const revokedAt = new Date().toISOString();
+    db.run("UPDATE personal_access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", [revokedAt, id], function (uErr) {
+      if (uErr) return res.status(500).json({ error: "Failed to revoke token." });
+      if (!this.changes) return res.status(404).json({ error: "Token not found." });
+      return res.json({ success: true, ok: true, revoked_at: revokedAt });
+    });
+  });
+});
+
+// Permanently delete a token that has already been revoked. Active tokens
+// must be revoked first so a live bearer secret can never be erased while it
+// still works. Session + CSRF only; bearer-scoped clients are denied earlier.
+app.delete("/api/tokens/:id", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  requireTokenManager(req, res, () => {
+    const idStr = req.params.id;
+    if (!/^\d+$/.test(idStr)) return res.status(404).json({ error: "Token not found." });
+    const id = Number(idStr);
     db.get("SELECT id, revoked_at FROM personal_access_tokens WHERE id = ?", [id], (err, row) => {
       if (err) return res.status(500).json({ error: "DB error" });
-      if (!row || row.revoked_at) return res.status(404).json({ error: "Token not found." });
-      db.run("UPDATE personal_access_tokens SET revoked_at = ? WHERE id = ?", [new Date().toISOString(), id], (uErr) => {
-        if (uErr) return res.status(500).json({ error: "Failed to revoke token." });
-        return res.json({ success: true });
+      if (!row) return res.status(404).json({ error: "Token not found." });
+      if (!row.revoked_at) return res.status(409).json({ error: "Revoke the token first." });
+      // idempotency_keys has no FK, so clear its rows for this token explicitly.
+      db.run("DELETE FROM idempotency_keys WHERE token_id = ?", [id], (kErr) => {
+        if (kErr) return res.status(500).json({ error: "Failed to delete token." });
+        db.run("DELETE FROM personal_access_tokens WHERE id = ? AND revoked_at IS NOT NULL", [id], function (dErr) {
+          if (dErr) return res.status(500).json({ error: "Failed to delete token." });
+          if (!this.changes) return res.status(404).json({ error: "Token not found." });
+          return res.json({ ok: true, id });
+        });
       });
     });
   });

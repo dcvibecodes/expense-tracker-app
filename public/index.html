@@ -458,44 +458,39 @@
 
         <section class="card" id="api-tokens-section">
           <h2>API Tokens</h2>
-          <p class="settings-desc">Personal access tokens let an external agent you approve run budget queries and log expenses you dictate, without your browser session. Tokens are bearer secrets — anyone holding one can use it.</p>
-          <div class="settings-add">
-            <input type="text" id="settings-token-name" placeholder="Token name (e.g. agent)" maxlength="80" />
-            <select id="settings-token-profile" class="settings-select">
-              <option value="read">Read only</option>
-              <option value="write">Read + write</option>
-            </select>
-            <button id="settings-token-add-btn" type="button" class="add-btn">+ Create</button>
+          <p class="settings-desc">Personal access tokens let an external agent you approve use Spend Less without your browser session. Tokens are bearer secrets — anyone holding one can use it.</p>
+          <div class="token-block" id="settings-tokens-block">
+            <h3 class="account-subhead">Existing tokens</h3>
+            <p id="settings-tokens-loading" class="token-empty" role="status">Loading…</p>
+            <div id="settings-tokens-error" class="token-error-row" hidden>
+              <span id="settings-tokens-error-text" class="form-msg error" role="alert"></span>
+              <button id="settings-tokens-retry" type="button" class="cancel-btn token-retry-btn">Retry</button>
+            </div>
+            <p id="settings-tokens-empty" class="token-empty" hidden>No API tokens yet.</p>
+            <div id="settings-tokens-list" class="token-list" role="list" hidden></div>
+            <p id="settings-tokens-message" class="form-msg token-block-msg" role="status"></p>
           </div>
-          <p id="settings-token-profile-warning" class="settings-desc" style="display:none;">Read + write tokens can add, edit and delete expenses. Only create one for an agent you trust, and only log changes you explicitly dictate.</p>
-          <div id="settings-token-once" style="display:none;">
-            <p class="settings-desc">Copy this token now — it is shown once and never again.</p>
-            <p id="settings-token-once-text" class="token-once-text"></p>
+          <div class="token-block" id="settings-token-create-block">
+            <h3 class="account-subhead">Create a token</h3>
             <div class="settings-add">
-              <input type="text" id="settings-token-once-value" readonly />
-              <button id="settings-token-copy-btn" type="button" class="add-btn">Copy</button>
+              <input type="text" id="settings-token-name" placeholder="Token name (e.g. agent)" maxlength="80" />
+              <select id="settings-token-profile" class="settings-select">
+                <option value="read">Read only</option>
+                <option value="write">Read + write</option>
+              </select>
+              <button id="settings-token-add-btn" type="button" class="add-btn">+ Create</button>
             </div>
-          </div>
-          <p id="settings-token-message" class="form-msg"></p>
-          <div class="token-table-desktop">
-            <div class="table-wrap">
-              <table class="token-table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Profile</th>
-                    <th>Created</th>
-                    <th>Last used</th>
-                    <th class="col-actions">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="settings-tokens-list">
-                  <tr><td colspan="5"><div class="skeleton-row"><div class="skeleton skeleton-text" style="flex:1"></div><div class="skeleton skeleton-text" style="width:80px"></div></div></td></tr>
-                </tbody>
-              </table>
+            <p id="settings-token-profile-warning" class="settings-desc" style="display:none;">Read + write tokens can add, edit and delete expenses. Only create one for an agent you trust, and only log changes you explicitly dictate.</p>
+            <div id="settings-token-once" style="display:none;">
+              <p class="settings-desc">Copy this token now — it is shown once and never again.</p>
+              <p id="settings-token-once-text" class="token-once-text"></p>
+              <div class="settings-add">
+                <input type="text" id="settings-token-once-value" readonly />
+                <button id="settings-token-copy-btn" type="button" class="add-btn">Copy</button>
+              </div>
             </div>
+            <p id="settings-token-message" class="form-msg" role="status"></p>
           </div>
-          <div id="settings-tokens-cards" class="token-cards"></div>
         </section>
 
         <section class="card" id="account-section">

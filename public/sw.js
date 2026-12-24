@@ -1,4 +1,4 @@
-const CACHE_NAME = "spend-less-v13";
+const CACHE_NAME = "spend-less-v14";
 const STATIC_ASSETS = [
   "/manifest.json",
   "/favicon.svg",

@@ -784,6 +784,243 @@ function anyOverlayOpen() {
   return !!document.querySelector(".modal-overlay.open, .mobile-form-overlay.open");
 }
 
+// Keyboard shortcuts use public/shortcuts.js as their single source of truth
+// for matching and for the shortcuts sheet.
+const SpendLessShortcutState = { returnFocus: null };
+
+function spendLessShortcutItems() {
+  const source = window.SpendLessShortcuts && Array.isArray(window.SpendLessShortcuts.groups)
+    ? window.SpendLessShortcuts.groups : [];
+  const items = [];
+  source.forEach((group) => {
+    (group.items || []).forEach((item) => { if (item && item.match) items.push(item); });
+  });
+  return items;
+}
+
+function spendLessShortcutMatches(item, event) {
+  const match = item.match;
+  if (!match || match.context) return false;
+  const mod = event.metaKey || event.ctrlKey;
+  if (match.mod) {
+    if (!mod || event.altKey || event.shiftKey) return false;
+  } else {
+    if (mod || event.altKey) return false;
+    if (event.shiftKey && match.key !== "?") return false;
+  }
+  if (match.code && event.code) return event.code === match.code;
+  if (match.key === "Escape") return event.key === "Escape";
+  return String(event.key || "").toLowerCase() === String(match.key || "").toLowerCase();
+}
+
+function spendingShortcutTextTarget(target) {
+  return target instanceof Element
+    && Boolean(target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+}
+
+function spendLessShortcutsOpen() {
+  const modal = document.getElementById("shortcuts-modal");
+  return !!(modal && modal.classList.contains("open"));
+}
+
+function renderSpendLessShortcuts() {
+  const list = document.getElementById("shortcuts-list");
+  const source = window.SpendLessShortcuts && Array.isArray(window.SpendLessShortcuts.groups)
+    ? window.SpendLessShortcuts.groups : [];
+  if (!list) return;
+  const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
+  list.textContent = "";
+  source.forEach((group) => {
+    const section = document.createElement("section");
+    section.className = "shortcuts-group";
+    const title = document.createElement("h3");
+    title.className = "shortcuts-group-title";
+    title.textContent = group.title || "";
+    section.appendChild(title);
+    (group.items || []).forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "shortcuts-row";
+      const keys = document.createElement("kbd");
+      keys.className = "shortcuts-keys";
+      keys.textContent = isMac ? item.mac : item.other;
+      const action = document.createElement("span");
+      action.className = "shortcuts-action";
+      action.textContent = item.action || "";
+      row.appendChild(keys);
+      row.appendChild(action);
+      section.appendChild(row);
+    });
+    list.appendChild(section);
+  });
+}
+
+function openSpendLessShortcuts() {
+  if (spendLessShortcutsOpen()) return;
+  SpendLessShortcutState.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  renderSpendLessShortcuts();
+  const modal = document.getElementById("shortcuts-modal");
+  if (!modal) return;
+  modal.classList.add("open");
+  document.body.style.overflow = "hidden";
+  const close = document.getElementById("shortcuts-close");
+  if (close) close.focus({ preventScroll: true });
+}
+
+function closeSpendLessShortcuts(restoreFocus) {
+  if (!spendLessShortcutsOpen()) return false;
+  const modal = document.getElementById("shortcuts-modal");
+  modal.classList.remove("open");
+  document.body.style.overflow = "";
+  const target = SpendLessShortcutState.returnFocus;
+  SpendLessShortcutState.returnFocus = null;
+  if (restoreFocus && target && target.isConnected && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function focusSpendLessSearch() {
+  if (!document.getElementById("tab-reports").classList.contains("active")) {
+    switchToTab("reports");
+  }
+  const desktop = document.getElementById("report-search");
+  const mobile = document.getElementById("mobile-report-search");
+  const visible = (el) => !!(el && el.offsetParent !== null);
+  const target = (visible(desktop) && desktop) || (visible(mobile) && mobile) || desktop || mobile;
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  if (typeof target.select === "function") target.select();
+}
+
+function startSpendLessExpense() {
+  if (!document.getElementById("tab-tracker").classList.contains("active")) {
+    switchToTab("tracker");
+  }
+  const isMobile = window.matchMedia("(max-width: 768px)").matches;
+  const overlay = document.getElementById("mobile-form-overlay");
+  if (isMobile && overlay && !overlay.classList.contains("open")) {
+    const fab = document.getElementById("mobile-add-fab");
+    if (fab) fab.click();
+  }
+  const details = document.getElementById("details");
+  if (details) {
+    details.focus({ preventScroll: true });
+    if (typeof details.select === "function" && !details.value) details.select();
+  }
+}
+
+function saveSpendLessOpenModal() {
+  const editModalEl = document.getElementById("edit-modal");
+  if (editModalEl && editModalEl.classList.contains("open")) {
+    const form = document.getElementById("edit-form");
+    const saveBtn = form && form.querySelector(".save-btn");
+    if (saveBtn && saveBtn.disabled) return true;
+    if (form) {
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+    return true;
+  }
+  const notesModalEl = document.getElementById("notes-modal");
+  if (notesModalEl && notesModalEl.classList.contains("open")) {
+    const btn = document.getElementById("notes-save-btn");
+    if (btn && !btn.disabled) btn.click();
+    return true;
+  }
+  const addOverlay = document.getElementById("mobile-form-overlay");
+  const active = document.activeElement;
+  const inExpenseForm = active instanceof Element && !!active.closest("#expense-form");
+  if ((addOverlay && addOverlay.classList.contains("open")) || inExpenseForm) {
+    const form = document.getElementById("expense-form");
+    if (form) {
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+    return true;
+  }
+  return false;
+}
+
+function closeSpendLessTopLayer() {
+  const confirmModal = document.getElementById("confirm-modal");
+  if (confirmModal && confirmModal.classList.contains("open")) {
+    const no = document.getElementById("confirm-modal-no");
+    if (no) no.click();
+    return true;
+  }
+  if (closeSpendLessShortcuts(true)) return true;
+  const mobileForm = document.getElementById("mobile-form-overlay");
+  if (mobileForm && mobileForm.classList.contains("open")) {
+    const close = document.getElementById("mobile-form-close");
+    if (close) close.click();
+    return true;
+  }
+  const reportFilter = document.getElementById("mobile-report-filter-overlay");
+  if (reportFilter && reportFilter.classList.contains("open")) {
+    const close = document.getElementById("mobile-report-filter-close");
+    if (close) close.click();
+    return true;
+  }
+  const editModalEl = document.getElementById("edit-modal");
+  if (editModalEl && editModalEl.classList.contains("open")) {
+    closeEditModal();
+    return true;
+  }
+  const notesModalEl = document.getElementById("notes-modal");
+  if (notesModalEl && notesModalEl.classList.contains("open")) {
+    closeNotesModal();
+    return true;
+  }
+  return false;
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || event.repeat) return;
+
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
+    if (spendLessShortcutsOpen()) return;
+    if (document.querySelector(".modal-overlay.open, .mobile-form-overlay.open")) {
+      if (saveSpendLessOpenModal()) event.preventDefault();
+    }
+    return;
+  }
+
+  const items = spendLessShortcutItems();
+  const active = document.activeElement;
+  const inField = spendingShortcutTextTarget(event.target) || spendingShortcutTextTarget(active);
+  for (const item of items) {
+    if (!spendLessShortcutMatches(item, event)) continue;
+    if (inField && !item.match.allowInField) continue;
+    if (anyOverlayOpen() && item.id !== "escape") continue;
+
+    if (item.id === "search") {
+      event.preventDefault();
+      closeSpendLessShortcuts(false);
+      focusSpendLessSearch();
+      return;
+    }
+    if (item.id === "shortcuts") {
+      event.preventDefault();
+      openSpendLessShortcuts();
+      return;
+    }
+    if (item.id === "new-expense") {
+      event.preventDefault();
+      startSpendLessExpense();
+      return;
+    }
+    if (item.id === "escape") {
+      if (closeSpendLessTopLayer()) event.preventDefault();
+      return;
+    }
+  }
+});
+
+document.getElementById("shortcuts-close")?.addEventListener("click", () => closeSpendLessShortcuts(true));
+document.getElementById("shortcuts-modal")?.addEventListener("click", (event) => {
+  if (event.target === document.getElementById("shortcuts-modal")) closeSpendLessShortcuts(true);
+});
+
 let lastAutoRefresh = Date.now();
 const AUTO_REFRESH_MIN_MS = 30000;
 let refreshing = false;
@@ -1286,14 +1523,6 @@ document.getElementById("clear-form-btn").addEventListener("click", () => {
   hideSuggestions();
   addExpenseMsg.textContent = "";
   addExpenseMsg.className = "form-msg";
-});
-
-document.addEventListener("keydown", e => {
-  if (e.key === "Escape") {
-    closeEditModal();
-    closeNotesModal();
-    if (activeModalTrap) { activeModalTrap(); activeModalTrap = null; }
-  }
 });
 
 // ===== NOTE TOGGLE =====

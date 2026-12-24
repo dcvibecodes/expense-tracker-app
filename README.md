@@ -1,6 +1,13 @@
-# Spend Less v5.2.1
+# Spend Less v5.3.0
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
+
+## What's New in v5.3.0
+
+- **Keyboard shortcuts** — press `?` to open a **Keyboard shortcuts** modal styled with Spend Less's existing modal, input and button tokens in both themes and phone width. `Cmd/Ctrl+K` switches to Reports and focuses the visible search box (desktop or mobile); `N` switches to Tracker and focuses Details (opening the mobile bottom sheet on phones); `Esc` closes one top layer per press — confirm dialog, shortcuts modal, mobile add sheet, mobile filter sheet, edit modal or note modal; `Cmd/Ctrl+Enter` saves the open edit/note modal, or submits the add-expense form when it is open/focused.
+- **One shortcut definition** — added `public/shortcuts.js` as the single source of truth for matching and the sheet. Single-letter keys ignore inputs, textareas, selects and contenteditable fields, respect IME composition, and add no visible phone UI.
+- **Cache busting** — `styles.css?v=530`, `shortcuts.js?v=530`, `app.js?v=530`; service worker cache bumped to `spend-less-v14`; `/shortcuts.js` added to the unauthenticated static asset list; version 5.3.0.
+- **Tests** — `npm test` (auth, smoke, and UI suites).
 
 ## What's New in v5.2.1
 

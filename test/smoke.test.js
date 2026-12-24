@@ -6,6 +6,7 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const sqlite3 = require("sqlite3");
 
 const ROOT = path.join(__dirname, "..");
 const dirs = [];
@@ -210,19 +211,49 @@ test("forecast tab visibility setting defaults on, saves, and rejects bad values
   } finally { await stopServer(srv); }
 });
 
-test("session cookie is Secure only when asked, and only over HTTPS with COOKIE_SECURE=auto", async () => {
+test("session cookie is Secure only when asked, persistent with Max-Age, and only over HTTPS with COOKIE_SECURE=auto", async () => {
   const cookieFor = async (env, headers) => {
     const p = port();
     const srv = await startServer({ dataDir: tmpDir(), port: p, env });
     try {
-      const res = await fetch(`http://127.0.0.1:${p}/api/csrf-token`, { headers });
-      return (res.headers.getSetCookie() || []).join(";");
+      const res = await fetch(`http://127.0.0.1:${p}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ username: "owner", password: "correct horse battery", confirm: "correct horse battery" }),
+      });
+      assert.equal(res.status, 200, await res.text());
+      return (res.headers.getSetCookie() || []).find((c) => c.startsWith("connect.sid=")) || "";
     } finally { await stopServer(srv); }
   };
   const plain = await cookieFor({}, {});
   assert.ok(plain.includes("connect.sid") && !/;\s*Secure/i.test(plain), "default: cookie works over plain HTTP");
+  assert.match(plain, /;\s*Expires=/i);
+  assert.match(plain, /;\s*Max-Age=60(?:4799|4800)\b/i, "session cookie is explicitly persistent");
   const auto = { TRUST_PROXY: "1", COOKIE_SECURE: "auto" };
   assert.ok(/;\s*Secure/i.test(await cookieFor(auto, { "X-Forwarded-Proto": "https" })), "auto: Secure behind an HTTPS proxy");
   const autoPlain = await cookieFor(auto, {});
   assert.ok(autoPlain.includes("connect.sid") && !/;\s*Secure/i.test(autoPlain), "auto: not Secure over plain HTTP (local use keeps working)");
+});
+
+test("anonymous public requests create no session cookie and no session rows", async () => {
+  const p = port();
+  const dataDir = tmpDir();
+  const srv = await startServer({ dataDir, port: p });
+  try {
+    for (const pathname of ["/", "/manifest.json", "/sw.js", "/styles.css", "/api/session", "/api/csrf-token"]) {
+      const res = await fetch(`http://127.0.0.1:${p}${pathname}`);
+      assert.ok(res.status < 500, pathname);
+      const cookies = (res.headers.getSetCookie() || []).filter((c) => c.startsWith("connect.sid="));
+      assert.equal(cookies.length, 0, `${pathname} must not emit a session cookie`);
+    }
+    const db = new sqlite3.Database(path.join(dataDir, "expenses.db"));
+    await new Promise((resolve, reject) => {
+      db.get("SELECT COUNT(*) AS count FROM sessions", (err, row) => {
+        if (err) reject(err); else {
+          try { assert.equal(row.count, 0, "no anonymous session rows"); resolve(); } catch (e) { reject(e); }
+        }
+      });
+    });
+    await new Promise((resolve) => db.close(resolve));
+  } finally { await stopServer(srv); }
 });

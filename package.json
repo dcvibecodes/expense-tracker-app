@@ -1,6 +1,6 @@
 {
   "name": "expense-tracker-plus",
-  "version": "5.2.0",
+  "version": "5.2.1",
   "description": "Spend Less \u2014 personal expense tracking app with SQLite database",
   "main": "server.js",
   "scripts": {

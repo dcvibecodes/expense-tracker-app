@@ -1,6 +1,12 @@
-# Spend Less v5.2.0
+# Spend Less v5.2.1
 
 Personal expense tracking PWA with SQLite database. Part of a unified suite with Invest More.
+
+## What's New in v5.2.1
+
+- **Session persistence hardening** — `connect.sid` now includes an explicit `Max-Age` alongside `Expires`, so it is unambiguously a persistent cookie for iOS Home Screen/Safari (same behavior as Scrawl and Relay, which did not report random sign-outs).
+- **No anonymous sessions on public traffic** — CSRF tokens are initialized only for already-authenticated sessions. `/`, `/api/session`, `/api/csrf-token`, `/manifest.json`, `/sw.js` and static assets no longer create anonymous session rows or emit `Set-Cookie` headers, removing hundreds of junk sessions and avoiding `Set-Cookie` noise on manifest/asset fetches.
+- **Tests** — Added checks for `Max-Age`, absence of anonymous session cookies/rows on public paths, and updated the cookie Secure/auto coverage.
 
 ## What's New in v5.2.0
 
